@@ -57,7 +57,13 @@ on its next `renew` and calls `acknowledge_cancel`. If the owner finishes
 first, `complete` wins and the job stays `succeeded`. If the owner dies, the
 expired lease goes to `canceled`, not back to the queue. Nothing is killed
 forcibly. `python -m durable_jobs --db PATH cancel ID` is the CLI form.
-- Day-1 databases upgrade in place (new state and column, tested).
+- Dead-letter handling: `fail(..., reason=)` stores a trimmed (500 char) failure
+reason, `list_jobs(state)` and `counts()` give summaries without payloads or
+tokens, and `replay(id)` moves a **dead** job back to queued with a fresh
+attempt budget (optionally a new one) and a `replays` counter. Other states
+cannot be replayed. Replay is an operator decision: if the task's effect is not
+idempotent it can run again. CLI: `list [--state S]`, `counts`, `replay ID`.
+- Older databases upgrade in place (new state, `cancel_requested`, `replays`; tested).
 - Allowlisted deterministic `sum_numbers` task only. No arbitrary import,
 shell, network or user-supplied code execution. `work-once` runs one attempt.
 - Tests for concurrency, retries, stale owners, deduplication, persistence and
@@ -80,14 +86,14 @@ claimed. Wall-clock changes affect leases; jobs longer than their lease can
 be retried unless the worker renews. Cancellation is cooperative: a worker
 that never renews learns of it only when its lease expires.
 
-No API, dead-letter replay, automatic heartbeat thread, metrics, scheduler,
+No HTTP/typed API, bulk replay, automatic heartbeat thread, dead-letter retention or alerts, metrics, scheduler,
 priority queue, retention or production deployment yet. Dead jobs can be
 inspected with status. A stuck process is recovered after its lease expires
 and another claim runs. Only the one Day-1 to Day-2 migration exists.
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 35 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 50 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite

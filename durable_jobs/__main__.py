@@ -16,6 +16,13 @@ def main():
     cancel = sub.add_parser('cancel')
     cancel.add_argument('id')
     sub.add_parser('work-once')
+    sub.add_parser('counts')
+    lst = sub.add_parser('list')
+    lst.add_argument('--state')
+    lst.add_argument('--limit', type=int, default=50)
+    replay = sub.add_parser('replay')
+    replay.add_argument('id')
+    replay.add_argument('--max-attempts', type=int)
     args = parser.parse_args()
     queue = Queue(args.db)
     if args.command == 'submit':
@@ -24,6 +31,13 @@ def main():
         print(queue.submit('sum_numbers', payload, key=args.key))
     elif args.command == 'status':
         print(json.dumps(queue.get(args.id), indent=2))
+    elif args.command == 'counts':
+        print(json.dumps(queue.counts()))
+    elif args.command == 'list':
+        print(json.dumps(queue.list_jobs(args.state, limit=args.limit), indent=2))
+    elif args.command == 'replay':
+        queue.replay(args.id, max_attempts=args.max_attempts)
+        print('queued')
     elif args.command == 'cancel':
         print(queue.cancel(args.id))
     else:

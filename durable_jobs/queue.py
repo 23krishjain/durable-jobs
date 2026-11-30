@@ -7,6 +7,9 @@ import time
 import uuid
 
 
+STATES = ('queued', 'running', 'succeeded', 'dead', 'canceled')
+
+
 class Conflict(ValueError):
     pass
 
@@ -60,6 +63,9 @@ class Queue:
             con.execute('''INSERT INTO jobs SELECT id,idem,task,payload,state,attempts,max_attempts,
                 available,lease_until,token,result,error,created,0 FROM jobs_old''')
             con.execute('DROP TABLE jobs_old')
+        cols = [r[1] for r in con.execute('PRAGMA table_info(jobs)')]
+        if 'replays' not in cols:
+            con.execute('ALTER TABLE jobs ADD COLUMN replays INTEGER NOT NULL DEFAULT 0')
         con.execute('CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available)')
 
     @contextmanager
@@ -145,14 +151,17 @@ class Queue:
             con.execute("UPDATE jobs SET state='succeeded',result=?,token=NULL,lease_until=NULL,error=NULL WHERE id=?",
                         (encoded, ident))
 
-    def fail(self, ident, token, *, retry_delay=1):
+    def fail(self, ident, token, *, retry_delay=1, reason='task failed'):
         positive(retry_delay, 'retry_delay')
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError('reason must be a non-empty string')
+        reason = reason.strip()[:500]  # stored for inspection; never put secrets here
         now = self._now()
         with self._transaction() as con:
             row = self._owned(con, ident, token, now)
             state = 'dead' if row['attempts'] >= row['max_attempts'] else 'queued'
-            con.execute('''UPDATE jobs SET state=?,available=?,error='task failed',
-                token=NULL,lease_until=NULL WHERE id=?''', (state, now + retry_delay, ident))
+            con.execute('''UPDATE jobs SET state=?,available=?,error=?,
+                token=NULL,lease_until=NULL WHERE id=?''', (state, now + retry_delay, reason, ident))
 
     def renew(self, ident, token, *, lease_seconds=30):
         """Extend a live lease from now. Raises CancelRequested if cancel was asked for."""
@@ -188,6 +197,43 @@ class Queue:
                 raise ValueError('no cancellation was requested')
             con.execute("UPDATE jobs SET state='canceled',token=NULL,lease_until=NULL,error='canceled' WHERE id=?",
                         (ident,))
+
+    def list_jobs(self, state=None, *, limit=50):
+        """Newest first. Summaries only: no payload, result or lease token."""
+        if state is not None and state not in STATES:
+            raise ValueError('state must be one of %s' % (STATES,))
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError('limit must be 1-500')
+        sql = 'SELECT id,task,state,attempts,max_attempts,replays,error,created FROM jobs'
+        args = []
+        if state:
+            sql += ' WHERE state=?'
+            args.append(state)
+        with self._transaction() as con:
+            rows = con.execute(sql + ' ORDER BY created DESC,id LIMIT ?', (*args, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def counts(self):
+        with self._transaction() as con:
+            found = dict(con.execute('SELECT state,count(*) FROM jobs GROUP BY state').fetchall())
+        return {s: found.get(s, 0) for s in STATES}
+
+    def replay(self, ident, *, max_attempts=None):
+        """Move a dead job back to queued with a fresh attempt budget. Only dead jobs
+        qualify. The previous error stays visible until the next attempt changes it.
+        An operator decision: replaying a job whose effect is not idempotent can repeat it."""
+        if max_attempts is not None and (type(max_attempts) is not int or not 1 <= max_attempts <= 20):
+            raise ValueError('max_attempts must be 1-20')
+        now = self._now()
+        with self._transaction() as con:
+            row = con.execute('SELECT * FROM jobs WHERE id=?', (ident,)).fetchone()
+            if row is None:
+                raise KeyError(ident)
+            if row['state'] != 'dead':
+                raise Conflict('only dead jobs can be replayed, job is %s' % row['state'])
+            con.execute('''UPDATE jobs SET state='queued',attempts=0,available=?,replays=replays+1,
+                cancel_requested=0,max_attempts=? WHERE id=?''',
+                        (now, max_attempts or row['max_attempts'], ident))
 
     def get(self, ident):
         with self._transaction() as con:

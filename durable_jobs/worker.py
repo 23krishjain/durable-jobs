@@ -23,8 +23,9 @@ def run_one(queue, *, lease_seconds=30):
         payload = json.loads(job['payload'])
         validate(job['task'], payload)
         result = {'total': sum(payload['numbers'])}
-    except (ValueError, TypeError, KeyError):
-        queue.fail(job['id'], job['token'], retry_delay=min(60, 2 ** (job['attempts'] - 1)))
+    except (ValueError, TypeError, KeyError) as exc:
+        queue.fail(job['id'], job['token'], retry_delay=min(60, 2 ** (job['attempts'] - 1)),
+                   reason='%s: %s' % (type(exc).__name__, exc))
     else:
         queue.complete(job['id'], job['token'], result)
     return job['id']
