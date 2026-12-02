@@ -64,8 +64,17 @@ attempt budget (optionally a new one) and a `replays` counter. Other states
 cannot be replayed. Replay is an operator decision: if the task's effect is not
 idempotent it can run again. CLI: `list [--state S]`, `counts`, `replay ID`.
 - Older databases upgrade in place (new state, `cancel_requested`, `replays`; tested).
-- Allowlisted deterministic `sum_numbers` task only. No arbitrary import,
-shell, network or user-supplied code execution. `work-once` runs one attempt.
+- Three allowlisted deterministic tasks (`durable_jobs/tasks.py`): `sum_numbers`,
+`word_count` (text up to 100,000 chars) and `pause` (sleeps up to 30 s, a stand-in
+for slow work). No arbitrary import, shell, network or user-supplied code execution.
+`work-once` runs one attempt in-process with no timeout.
+- Supervised worker (`run_supervised`, CLI `work-supervised [--timeout S] [--lease S]`):
+runs the attempt in a child process, renews the lease about every third of its length,
+and kills the child on a per-attempt timeout (the attempt fails with a `TimeoutError`
+reason and follows the normal retry/dead-letter path) or when cancellation is
+requested (job becomes `canceled`). A child that exits non-zero is recorded as a
+`ChildError` failure. If the lease is lost the child is killed and the job is left
+alone. Submit with `submit --task pause --key K 20`.
 - Tests for concurrency, retries, stale owners, deduplication, persistence and
 an actual subprocess exit after claiming, followed by recovery on restart.
 
@@ -83,8 +92,11 @@ broker distributed over hosts. Concurrency tests show correctness for their
 specific contenders, not throughput, scalability or full fault tolerance.
 No power-loss, disk corruption, network filesystem or clock-jump test is
 claimed. Wall-clock changes affect leases; jobs longer than their lease can
-be retried unless the worker renews. Cancellation is cooperative: a worker
-that never renews learns of it only when its lease expires.
+be retried unless the worker renews. Cancellation is cooperative with the plain API: a worker
+that never renews learns of it only when its lease expires. The supervised worker
+kills its child on cancel, but a task's already-performed external effects are not undone
+(none exist here). Supervised timing tests use the real clock and short sleeps; they
+check behaviour, not precision, and the supervisor polls every 50 ms.
 
 No HTTP/typed API, bulk replay, automatic heartbeat thread, dead-letter retention or alerts, metrics, scheduler,
 priority queue, retention or production deployment yet. Dead jobs can be
@@ -93,7 +105,7 @@ and another claim runs. Only the one Day-1 to Day-2 migration exists.
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 50 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 59 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite

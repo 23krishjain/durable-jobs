@@ -1,7 +1,7 @@
 import argparse
 import json
 from .queue import Queue
-from .worker import run_one, validate
+from .worker import run_one, run_supervised, validate
 
 
 def main():
@@ -10,12 +10,16 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     submit = sub.add_parser('submit')
     submit.add_argument('--key', required=True)
-    submit.add_argument('numbers', type=int, nargs='*')
+    submit.add_argument('--task', default='sum_numbers', choices=['sum_numbers', 'word_count', 'pause'])
+    submit.add_argument('values', nargs='*', help='ints for sum_numbers, words for word_count, one number of seconds for pause')
     status = sub.add_parser('status')
     status.add_argument('id')
     cancel = sub.add_parser('cancel')
     cancel.add_argument('id')
     sub.add_parser('work-once')
+    sup = sub.add_parser('work-supervised')
+    sup.add_argument('--timeout', type=float, default=10)
+    sup.add_argument('--lease', type=float, default=30)
     sub.add_parser('counts')
     lst = sub.add_parser('list')
     lst.add_argument('--state')
@@ -26,9 +30,16 @@ def main():
     args = parser.parse_args()
     queue = Queue(args.db)
     if args.command == 'submit':
-        payload = {'numbers': args.numbers}
-        validate('sum_numbers', payload)
-        print(queue.submit('sum_numbers', payload, key=args.key))
+        if args.task == 'sum_numbers':
+            payload = {'numbers': [int(v) for v in args.values]}
+        elif args.task == 'word_count':
+            payload = {'text': ' '.join(args.values)}
+        else:
+            if len(args.values) != 1:
+                parser.error('pause takes exactly one number of seconds')
+            payload = {'seconds': float(args.values[0])}
+        validate(args.task, payload)
+        print(queue.submit(args.task, payload, key=args.key))
     elif args.command == 'status':
         print(json.dumps(queue.get(args.id), indent=2))
     elif args.command == 'counts':
@@ -40,6 +51,8 @@ def main():
         print('queued')
     elif args.command == 'cancel':
         print(queue.cancel(args.id))
+    elif args.command == 'work-supervised':
+        print(run_supervised(queue, lease_seconds=args.lease, task_timeout=args.timeout) or 'idle')
     else:
         print(run_one(queue) or 'idle')
 
