@@ -29,6 +29,18 @@ python -m durable_jobs --db demo.sqlite3 work-once
 python -m durable_jobs --db demo.sqlite3 status JOB_ID
 ```
 
+Or manage jobs over the loopback JSON API (it never runs attempts; workers
+stay separate processes):
+
+```sh
+python -m durable_jobs --db demo.sqlite3 serve --port 8080
+curl -X POST localhost:8080/jobs -H 'Content-Type: application/json' \
+  -d '{"key":"example","task":"sum_numbers","payload":{"numbers":[10,20,30]}}'
+curl localhost:8080/jobs/JOB_ID
+curl -X POST localhost:8080/jobs/JOB_ID/cancel
+curl localhost:8080/counts
+```
+
 Expected result is `{"total":60}` and state `succeeded`. Resubmitting the same
 key/task/canonical JSON/max-attempts returns the same ID. Reusing that key for
 a different request raises `Conflict`. No external services, paid APIs or
@@ -75,6 +87,13 @@ reason and follows the normal retry/dead-letter path) or when cancellation is
 requested (job becomes `canceled`). A child that exits non-zero is recorded as a
 `ChildError` failure. If the lease is lost the child is killed and the job is left
 alone. Submit with `submit --task pause --key K 20`.
+- Loopback-only JSON HTTP API (`serve --port`, stdlib): `POST /jobs`
+(validated submit, idempotent by key), `GET /jobs/ID`, `GET /jobs?state=&limit=`,
+`GET /counts`, `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`. Binds 127.0.0.1
+only, no auth or TLS, 256KiB body cap, strict JSON (NaN/Infinity rejected),
+unknown fields rejected. Errors are static type names plus validator messages;
+unknown ids are 404 without echoing the id. The API manages job records only:
+no route runs an attempt, so a stuck task cannot wedge a request.
 - Tests for concurrency, retries, stale owners, deduplication, persistence and
 an actual subprocess exit after claiming, followed by recovery on restart.
 
@@ -98,14 +117,17 @@ kills its child on cancel, but a task's already-performed external effects are n
 (none exist here). Supervised timing tests use the real clock and short sleeps; they
 check behaviour, not precision, and the supervisor polls every 50 ms.
 
-No HTTP/typed API, bulk replay, automatic heartbeat thread, dead-letter retention or alerts, metrics, scheduler,
+The HTTP API is loopback-only with no authentication, rate limiting or TLS;
+exposing it to a network would let anyone submit or cancel jobs. It adds no
+new execution capability: workers remain separate CLI processes. Still no
+bulk replay, automatic heartbeat thread, dead-letter retention or alerts, metrics, scheduler,
 priority queue, retention or production deployment yet. Dead jobs can be
 inspected with status. A stuck process is recovered after its lease expires
 and another claim runs. Only the one Day-1 to Day-2 migration exists.
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 59 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 71 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite

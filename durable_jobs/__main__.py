@@ -27,6 +27,8 @@ def main():
     replay = sub.add_parser('replay')
     replay.add_argument('id')
     replay.add_argument('--max-attempts', type=int)
+    serve = sub.add_parser('serve', help='Loopback-only JSON API (manages jobs, never runs attempts)')
+    serve.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
     queue = Queue(args.db)
     if args.command == 'submit':
@@ -51,6 +53,9 @@ def main():
         print('queued')
     elif args.command == 'cancel':
         print(queue.cancel(args.id))
+    elif args.command == 'serve':
+        from .server import main as serve_main
+        return serve_main(['--db', args.db, '--port', str(args.port)])
     elif args.command == 'work-supervised':
         print(run_supervised(queue, lease_seconds=args.lease, task_timeout=args.timeout) or 'idle')
     else:

@@ -1,0 +1,173 @@
+import http.client
+import json
+import os
+import tempfile
+import threading
+import unittest
+
+from durable_jobs.queue import Queue
+from durable_jobs.server import make_server
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        fd, self.db = tempfile.mkstemp(suffix='.sqlite3')
+        os.close(fd)
+        self.addCleanup(os.unlink, self.db)
+        self.queue = Queue(self.db)
+        self.server = make_server(0, self.queue)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+
+    def request(self, method, path, body=None, raw=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        if body is not None:
+            raw = json.dumps(body).encode()
+            headers = {'Content-Type': 'application/json'}
+        conn.request(method, path, body=raw, headers=headers or {})
+        response = conn.getresponse()
+        data = response.read()
+        conn.close()
+        try:
+            parsed = json.loads(data)
+        except ValueError:
+            parsed = None
+        return response.status, parsed
+
+    def submit(self, **overrides):
+        body = {'key': 'k1', 'task': 'sum_numbers', 'payload': {'numbers': [1, 2, 3]}}
+        body.update(overrides)
+        return self.request('POST', '/jobs', body=body)
+
+    def test_submit_status_flow(self):
+        status, data = self.submit()
+        self.assertEqual(status, 201)
+        ident = data['id']
+        status, data = self.request('GET', '/jobs/' + ident)
+        self.assertEqual(status, 200)
+        self.assertEqual(data['state'], 'queued')
+        self.assertEqual(data['payload'], {'numbers': [1, 2, 3]})
+        self.assertNotIn('token', data)
+
+    def test_submit_dedupes_same_key(self):
+        first = self.submit()[1]['id']
+        status, second = self.submit()
+        self.assertEqual(status, 201)
+        self.assertEqual(first, second['id'])
+        self.assertEqual(self.queue.counts()['queued'], 1)
+
+    def test_submit_conflicting_key_409(self):
+        self.submit()
+        status, data = self.submit(payload={'numbers': [9]})
+        self.assertEqual(status, 409)
+        self.assertEqual(data['error'], 'Conflict')
+
+    def test_submit_validation_400(self):
+        for overrides in (
+            {'task': 'rm_rf'},
+            {'payload': {'numbers': ['a']}},
+            {'payload': 'not-an-object'},
+            {'key': ''},
+            {'max_attempts': 0},
+            {'max_attempts': 21},
+            {'unexpected': True},
+        ):
+            status, data = self.submit(**overrides)
+            self.assertEqual(status, 400, overrides)
+            self.assertEqual(data['error'], 'ValueError')
+        for missing in ('key', 'task', 'payload'):
+            body = {'key': 'k', 'task': 'sum_numbers', 'payload': {'numbers': [1]}}
+            del body[missing]
+            self.assertEqual(self.request('POST', '/jobs', body=body)[0], 400)
+
+    def test_submit_rejects_bad_body(self):
+        self.assertEqual(self.request('POST', '/jobs')[0], 400)
+        self.assertEqual(self.request('POST', '/jobs', raw=b'{nope')[0], 400)
+        self.assertEqual(self.request('POST', '/jobs', raw=b'[1,2]')[0], 400)
+        self.assertEqual(self.request('POST', '/jobs',
+                                      raw=b'{"key":"k","task":"pause","payload":{"seconds":NaN}}')[0],
+                         400)
+        status, _ = self.request('POST', '/jobs', raw=b' ' * (300 * 1024))
+        self.assertEqual(status, 400)
+
+    def test_unknown_job_404_without_echo(self):
+        status, data = self.request('GET', '/jobs/no-such-id')
+        self.assertEqual(status, 404)
+        self.assertNotIn('no-such-id', json.dumps(data))
+        self.assertEqual(self.request('POST', '/jobs/no-such-id/cancel')[0], 404)
+        self.assertEqual(self.request('POST', '/jobs/no-such-id/replay')[0], 404)
+
+    def test_cancel_queued(self):
+        ident = self.submit()[1]['id']
+        status, data = self.request('POST', '/jobs/%s/cancel' % ident)
+        self.assertEqual(status, 200)
+        self.assertEqual(data['state'], 'canceled')
+
+    def test_counts_and_list(self):
+        self.submit(key='a')
+        self.submit(key='b')
+        self.request('POST', '/jobs/%s/cancel' % self.submit(key='c')[1]['id'])
+        status, data = self.request('GET', '/counts')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['queued'], 2)
+        self.assertEqual(data['canceled'], 1)
+        status, data = self.request('GET', '/jobs?state=canceled')
+        self.assertEqual(len(data['jobs']), 1)
+        self.assertNotIn('payload', data['jobs'][0])
+        self.assertNotIn('token', data['jobs'][0])
+        status, data = self.request('GET', '/jobs?limit=1')
+        self.assertEqual(len(data['jobs']), 1)
+        self.assertEqual(self.request('GET', '/jobs?state=bogus')[0], 400)
+        self.assertEqual(self.request('GET', '/jobs?state=')[0], 400)
+        self.assertEqual(self.request('GET', '/jobs?limit=0')[0], 400)
+        self.assertEqual(self.request('GET', '/jobs?limit=lots')[0], 400)
+
+    def drive_dead(self, ident):
+        job = self.queue.claim(lease_seconds=30)
+        self.assertEqual(job['id'], ident)
+        for _ in range(job['max_attempts']):
+            current = self.queue.get(ident)
+            if current['state'] != 'running':
+                job = self.queue.claim(lease_seconds=30)
+            self.queue.fail(ident, job['token'], retry_delay=1, reason='boom')
+
+    def test_replay_dead_job(self):
+        ident = self.submit(max_attempts=1)[1]['id']
+        self.drive_dead(ident)
+        self.assertEqual(self.queue.get(ident)['state'], 'dead')
+        status, data = self.request('POST', '/jobs/%s/replay' % ident)
+        self.assertEqual(status, 200)
+        self.assertEqual(data['state'], 'queued')
+        self.assertEqual(self.queue.get(ident)['replays'], 1)
+
+    def test_replay_with_max_attempts_and_conflict(self):
+        ident = self.submit(max_attempts=1)[1]['id']
+        status, data = self.request('POST', '/jobs/%s/replay' % ident)
+        self.assertEqual(status, 409)
+        self.assertEqual(data['error'], 'Conflict')
+        self.drive_dead(ident)
+        status, _ = self.request('POST', '/jobs/%s/replay' % ident,
+                                 body={'max_attempts': 5})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.queue.get(ident)['max_attempts'], 5)
+        self.assertEqual(self.request('POST', '/jobs/%s/replay' % ident,
+                                      body={'max_attempts': 99})[0], 400)
+
+    def test_unknown_routes_404(self):
+        self.assertEqual(self.request('GET', '/nope')[0], 404)
+        self.assertEqual(self.request('POST', '/nope')[0], 404)
+        self.assertEqual(self.request('GET', '/jobs/x/y')[0], 404)
+        self.assertEqual(self.request('POST', '/jobs/x/cancelextra')[0], 404)
+
+    def test_server_never_runs_attempts(self):
+        self.submit()
+        status, data = self.request('GET', '/counts')
+        self.assertEqual(data['queued'], 1)
+        self.assertEqual(data['succeeded'], 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,189 @@
+"""Loopback-only JSON HTTP API over the job queue.
+
+Trusted local inputs on a single-user machine. Binds 127.0.0.1/::1 only; no
+authentication or TLS, so do not expose it to a network. The API manages job
+records: submit, inspect, cancel, replay. It never runs attempts; workers stay
+separate processes, so a stuck task cannot wedge an HTTP request.
+
+Error responses carry a static type name and, for client-fixable problems
+(ValueError/Conflict), the validator's static message. No paths, internals or
+echoed payloads. Unknown job ids are 404 without echoing the id.
+"""
+import argparse
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import sys
+from urllib.parse import urlparse, parse_qs
+
+from .queue import Queue, Conflict
+from .tasks import validate
+
+MAX_BODY_BYTES = 256 * 1024
+LOOPBACK_HOSTS = {'127.0.0.1', '::1', 'localhost'}
+
+
+def _strict_json(raw):
+    """Parse JSON, rejecting NaN/Infinity (not valid JSON, not storable)."""
+    def reject(value):
+        raise ValueError('NaN and Infinity are not valid JSON')
+    return json.loads(raw, parse_constant=reject)
+
+
+def make_handler(queue, max_bytes=MAX_BODY_BYTES):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = 'durable-jobs/0'
+
+        def _json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _error(self, exc):
+            if isinstance(exc, KeyError):
+                self._json(404, {'error': 'NotFound'})
+            elif isinstance(exc, Conflict):
+                self._json(409, {'error': 'Conflict', 'detail': str(exc)})
+            elif isinstance(exc, (ValueError, json.JSONDecodeError)):
+                detail = str(exc) if isinstance(exc, ValueError) else 'invalid JSON'
+                self._json(400, {'error': 'ValueError', 'detail': detail})
+            else:
+                self._json(500, {'error': type(exc).__name__})
+
+        def _body(self):
+            """Bounded JSON object body, or None after an error was sent."""
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                self._json(400, {'error': 'ValueError', 'detail': 'invalid content length'})
+                return None
+            if length <= 0 or length > max_bytes:
+                self._json(400, {'error': 'ValueError',
+                                 'detail': 'body missing or exceeds the size limit'})
+                return None
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self._json(400, {'error': 'ValueError', 'detail': 'content length mismatch'})
+                return None
+            try:
+                data = _strict_json(raw)
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._json(400, {'error': 'ValueError',
+                                 'detail': str(exc) if isinstance(exc, ValueError) and 'NaN' in str(exc) else 'invalid JSON'})
+                return None
+            if not isinstance(data, dict):
+                self._json(400, {'error': 'ValueError', 'detail': 'body must be a JSON object'})
+                return None
+            return data
+
+        def _job_id(self, path, suffix=''):
+            """Path of /jobs/<id>[/<suffix>]; returns id or None after a 404."""
+            parts = [p for p in path.split('/') if p]
+            want = 2 + bool(suffix)
+            if len(parts) != want or parts[0] != 'jobs' or (suffix and parts[2] != suffix):
+                self._json(404, {'error': 'NotFound'})
+                return None
+            return parts[1]
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path, params = parsed.path, parse_qs(parsed.query, keep_blank_values=True)
+            try:
+                if path == '/counts':
+                    self._json(200, queue.counts())
+                elif path == '/jobs':
+                    state = params.get('state', [None])[0]
+                    raw_limit = params.get('limit', ['50'])[0]
+                    try:
+                        limit = int(raw_limit)
+                    except ValueError:
+                        raise ValueError('limit must be an integer from 1 to 500')
+                    self._json(200, {'jobs': queue.list_jobs(state, limit=limit)})
+                else:
+                    ident = self._job_id(path)
+                    if ident is not None:
+                        self._json(200, queue.get(ident))
+            except (KeyError, Conflict, ValueError) as exc:
+                self._error(exc)
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            try:
+                if path == '/jobs':
+                    data = self._body()
+                    if data is None:
+                        return
+                    unknown = set(data) - {'key', 'task', 'payload', 'max_attempts'}
+                    if unknown:
+                        raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
+                    if 'key' not in data or 'task' not in data or 'payload' not in data:
+                        raise ValueError('key, task and payload are required')
+                    validate(data['task'], data['payload'])
+                    ident = queue.submit(data['task'], data['payload'], key=data['key'],
+                                         max_attempts=data.get('max_attempts', 3))
+                    self._json(201, {'id': ident})
+                else:
+                    parts = [p for p in path.split('/') if p]
+                    if len(parts) != 3 or parts[0] != 'jobs' or parts[2] not in ('cancel', 'replay'):
+                        self._json(404, {'error': 'NotFound'})
+                        return
+                    ident, action = parts[1], parts[2]
+                    if action == 'cancel':
+                        self._json(200, {'state': queue.cancel(ident)})
+                        return
+                    max_attempts = None
+                    length = int(self.headers.get('Content-Length') or 0)
+                    if length:
+                        data = self._body()
+                        if data is None:
+                            return
+                        unknown = set(data) - {'max_attempts'}
+                        if unknown:
+                            raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
+                        max_attempts = data.get('max_attempts')
+                    queue.replay(ident, max_attempts=max_attempts)
+                    self._json(200, {'state': 'queued'})
+            except (KeyError, Conflict, ValueError) as exc:
+                self._error(exc)
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+def make_server(port, queue, host='127.0.0.1', max_bytes=MAX_BODY_BYTES):
+    if host not in LOOPBACK_HOSTS:
+        raise ValueError('refusing to bind outside loopback')
+    return ThreadingHTTPServer((host, port), make_handler(queue, max_bytes))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description='Loopback-only JSON API for the durable-jobs queue. '
+                    'Trusted local inputs; do not expose to a network. '
+                    'Workers are separate; this server never runs attempts.')
+    parser.add_argument('--db', default='jobs.sqlite3')
+    parser.add_argument('--port', type=int, default=8080)
+    parser.add_argument('--host', default='127.0.0.1')
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.error('port must be from 1 to 65535')
+    server = make_server(args.port, Queue(args.db), host=args.host)
+    host, port = server.server_address[:2]
+    print(f'Serving on http://{host}:{port} (loopback only). Ctrl+C to stop.',
+          file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
