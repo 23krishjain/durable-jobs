@@ -156,6 +156,44 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('POST', '/jobs/%s/replay' % ident,
                                       body={'max_attempts': 99})[0], 400)
 
+    def test_replay_all_endpoint(self):
+        a = self.submit(key='a', max_attempts=1)[1]['id']
+        b = self.submit(key='b', max_attempts=1)[1]['id']
+        self.drive_dead(a)
+        self.drive_dead(b)
+        status, data = self.request('POST', '/jobs/replay-all')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['replayed'], 2)
+        self.drive_dead(a)
+        status, data = self.request('POST', '/jobs/replay-all',
+                                    body={'max_attempts': 4})
+        self.assertEqual(data['replayed'], 1)
+        self.assertEqual(self.queue.get(a)['max_attempts'], 4)
+        self.assertEqual(self.request('POST', '/jobs/replay-all',
+                                      body={'bogus': 1})[0], 400)
+        self.assertEqual(self.request('POST', '/jobs/replay-all',
+                                      body={'max_attempts': 0})[0], 400)
+
+    def test_prune_endpoint(self):
+        dead = self.submit(key='a', max_attempts=1)[1]['id']
+        self.drive_dead(dead)
+        status, data = self.request('POST', '/jobs/prune',
+                                    body={'state': 'dead', 'older_than': 3600})
+        # Just-finished job is newer than the cutoff; nothing pruned yet.
+        self.assertEqual((status, data['pruned']), (200, 0))
+        status, data = self.request('POST', '/jobs/prune',
+                                    body={'state': 'dead', 'older_than': 0})
+        self.assertEqual(status, 400)
+        status, data = self.request('POST', '/jobs/prune',
+                                    body={'state': 'dead', 'older_than': 0.000001})
+        self.assertEqual(data['pruned'], 1)
+        self.assertEqual(self.request('GET', '/jobs/' + dead)[0], 404)
+        for body in ({'state': 'dead'}, {'older_than': 1}, {},
+                     {'state': 'queued', 'older_than': 1},
+                     {'state': 'dead', 'older_than': 'old'},
+                     {'state': 'dead', 'older_than': 1, 'extra': 1}):
+            self.assertEqual(self.request('POST', '/jobs/prune', body=body)[0], 400, body)
+
     def test_unknown_routes_404(self):
         self.assertEqual(self.request('GET', '/nope')[0], 404)
         self.assertEqual(self.request('POST', '/nope')[0], 404)

@@ -66,6 +66,11 @@ class Queue:
         cols = [r[1] for r in con.execute('PRAGMA table_info(jobs)')]
         if 'replays' not in cols:
             con.execute('ALTER TABLE jobs ADD COLUMN replays INTEGER NOT NULL DEFAULT 0')
+        if 'finished' not in cols:
+            # Terminal transition time. NULL for non-terminal jobs and for
+            # terminal jobs written before this column existed; pruning falls
+            # back to created for those (documented in README/day-06).
+            con.execute('ALTER TABLE jobs ADD COLUMN finished REAL')
         con.execute('CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available)')
 
     @contextmanager
@@ -126,8 +131,9 @@ class Queue:
             con.execute('''UPDATE jobs SET
                 state=CASE WHEN cancel_requested THEN 'canceled'
                            WHEN attempts>=max_attempts THEN 'dead' ELSE 'queued' END,
-                token=NULL, lease_until=NULL, available=?, error='lease expired'
-                WHERE state='running' AND lease_until<=?''', (now, now))
+                token=NULL, lease_until=NULL, available=?, error='lease expired',
+                finished=CASE WHEN cancel_requested OR attempts>=max_attempts THEN ? ELSE finished END
+                WHERE state='running' AND lease_until<=?''', (now, now, now))
             row = con.execute('''SELECT * FROM jobs WHERE state='queued' AND available<=?
                 ORDER BY available,created,id LIMIT 1''', (now,)).fetchone()
             if row is None:
@@ -148,8 +154,8 @@ class Queue:
         encoded, now = self._json(result), self._now()
         with self._transaction() as con:
             self._owned(con, ident, token, now)
-            con.execute("UPDATE jobs SET state='succeeded',result=?,token=NULL,lease_until=NULL,error=NULL WHERE id=?",
-                        (encoded, ident))
+            con.execute("UPDATE jobs SET state='succeeded',result=?,token=NULL,lease_until=NULL,error=NULL,finished=? WHERE id=?",
+                        (encoded, now, ident))
 
     def fail(self, ident, token, *, retry_delay=1, reason='task failed'):
         positive(retry_delay, 'retry_delay')
@@ -161,7 +167,8 @@ class Queue:
             row = self._owned(con, ident, token, now)
             state = 'dead' if row['attempts'] >= row['max_attempts'] else 'queued'
             con.execute('''UPDATE jobs SET state=?,available=?,error=?,
-                token=NULL,lease_until=NULL WHERE id=?''', (state, now + retry_delay, reason, ident))
+                token=NULL,lease_until=NULL,finished=? WHERE id=?''',
+                (state, now + retry_delay, reason, now if state == 'dead' else None, ident))
 
     def renew(self, ident, token, *, lease_seconds=30):
         """Extend a live lease from now. Raises CancelRequested if cancel was asked for."""
@@ -182,7 +189,7 @@ class Queue:
             if row is None:
                 raise KeyError(ident)
             if row['state'] == 'queued':
-                con.execute("UPDATE jobs SET state='canceled',error='canceled' WHERE id=?", (ident,))
+                con.execute("UPDATE jobs SET state='canceled',error='canceled',finished=? WHERE id=?", (self._now(), ident))
                 return 'canceled'
             if row['state'] == 'running':
                 con.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?', (ident,))
@@ -195,8 +202,8 @@ class Queue:
             row = self._owned(con, ident, token, now)
             if not row['cancel_requested']:
                 raise ValueError('no cancellation was requested')
-            con.execute("UPDATE jobs SET state='canceled',token=NULL,lease_until=NULL,error='canceled' WHERE id=?",
-                        (ident,))
+            con.execute("UPDATE jobs SET state='canceled',token=NULL,lease_until=NULL,error='canceled',finished=? WHERE id=?",
+                        (now, ident))
 
     def list_jobs(self, state=None, *, limit=50):
         """Newest first. Summaries only: no payload, result or lease token."""
@@ -204,7 +211,7 @@ class Queue:
             raise ValueError('state must be one of %s' % (STATES,))
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError('limit must be 1-500')
-        sql = 'SELECT id,task,state,attempts,max_attempts,replays,error,created FROM jobs'
+        sql = 'SELECT id,task,state,attempts,max_attempts,replays,error,created,finished FROM jobs'
         args = []
         if state:
             sql += ' WHERE state=?'
@@ -232,8 +239,37 @@ class Queue:
             if row['state'] != 'dead':
                 raise Conflict('only dead jobs can be replayed, job is %s' % row['state'])
             con.execute('''UPDATE jobs SET state='queued',attempts=0,available=?,replays=replays+1,
-                cancel_requested=0,max_attempts=? WHERE id=?''',
+                cancel_requested=0,max_attempts=?,finished=NULL WHERE id=?''',
                         (now, max_attempts or row['max_attempts'], ident))
+
+    def replay_all(self, *, max_attempts=None):
+        """Replay every dead job in one transaction. Returns how many.
+        Same operator caveat as replay: non-idempotent effects can repeat."""
+        if max_attempts is not None and (type(max_attempts) is not int or not 1 <= max_attempts <= 20):
+            raise ValueError('max_attempts must be 1-20')
+        now = self._now()
+        with self._transaction() as con:
+            cur = con.execute('''UPDATE jobs SET state='queued',attempts=0,available=?,replays=replays+1,
+                cancel_requested=0,finished=NULL,
+                max_attempts=COALESCE(?, max_attempts) WHERE state='dead' ''',
+                (now, max_attempts))
+            return cur.rowcount
+
+    TERMINAL = ('succeeded', 'dead', 'canceled')
+
+    def prune(self, state, *, older_than):
+        """Delete terminal jobs whose finished time (or created, for rows
+        written before the finished column existed) is at least older_than
+        seconds in the past. Returns how many were deleted. Deletion is
+        permanent: payloads, results and errors are gone."""
+        if state not in self.TERMINAL:
+            raise ValueError('state must be one of %s' % (self.TERMINAL,))
+        positive(older_than, 'older_than')
+        cutoff = self._now() - older_than
+        with self._transaction() as con:
+            cur = con.execute('DELETE FROM jobs WHERE state=? AND COALESCE(finished, created) <= ?',
+                              (state, cutoff))
+            return cur.rowcount
 
     def get(self, ident):
         with self._transaction() as con:

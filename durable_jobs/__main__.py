@@ -27,6 +27,12 @@ def main():
     replay = sub.add_parser('replay')
     replay.add_argument('id')
     replay.add_argument('--max-attempts', type=int)
+    rall = sub.add_parser('replay-all', help='Replay every dead job')
+    rall.add_argument('--max-attempts', type=int)
+    prune = sub.add_parser('prune', help='Permanently delete old terminal jobs')
+    prune.add_argument('--state', required=True, choices=['succeeded', 'dead', 'canceled'])
+    prune.add_argument('--older-than', type=float, required=True,
+                       help='Seconds since the job finished (or was created, for pre-Day-6 rows)')
     serve = sub.add_parser('serve', help='Loopback-only JSON API (manages jobs, never runs attempts)')
     serve.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
@@ -51,6 +57,10 @@ def main():
     elif args.command == 'replay':
         queue.replay(args.id, max_attempts=args.max_attempts)
         print('queued')
+    elif args.command == 'replay-all':
+        print(json.dumps({'replayed': queue.replay_all(max_attempts=args.max_attempts)}))
+    elif args.command == 'prune':
+        print(json.dumps({'pruned': queue.prune(args.state, older_than=args.older_than)}))
     elif args.command == 'cancel':
         print(queue.cancel(args.id))
     elif args.command == 'serve':

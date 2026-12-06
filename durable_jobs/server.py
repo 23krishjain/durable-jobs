@@ -127,6 +127,30 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
                     self._json(201, {'id': ident})
                 else:
                     parts = [p for p in path.split('/') if p]
+                    if parts == ['jobs', 'replay-all']:
+                        max_attempts = None
+                        if int(self.headers.get('Content-Length') or 0):
+                            data = self._body()
+                            if data is None:
+                                return
+                            unknown = set(data) - {'max_attempts'}
+                            if unknown:
+                                raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
+                            max_attempts = data.get('max_attempts')
+                        self._json(200, {'replayed': queue.replay_all(max_attempts=max_attempts)})
+                        return
+                    if parts == ['jobs', 'prune']:
+                        data = self._body()
+                        if data is None:
+                            return
+                        unknown = set(data) - {'state', 'older_than'}
+                        if unknown:
+                            raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
+                        if 'state' not in data or 'older_than' not in data:
+                            raise ValueError('state and older_than are required')
+                        removed = queue.prune(data['state'], older_than=data['older_than'])
+                        self._json(200, {'pruned': removed})
+                        return
                     if len(parts) != 3 or parts[0] != 'jobs' or parts[2] not in ('cancel', 'replay'):
                         self._json(404, {'error': 'NotFound'})
                         return

@@ -75,7 +75,16 @@ tokens, and `replay(id)` moves a **dead** job back to queued with a fresh
 attempt budget (optionally a new one) and a `replays` counter. Other states
 cannot be replayed. Replay is an operator decision: if the task's effect is not
 idempotent it can run again. CLI: `list [--state S]`, `counts`, `replay ID`.
-- Older databases upgrade in place (new state, `cancel_requested`, `replays`; tested).
+- Bulk and retention operations: `replay_all(max_attempts=None)` replays every
+dead job in one transaction (same non-idempotency caveat), and
+`prune(state, older_than=)` permanently deletes terminal jobs (`succeeded`,
+`dead`, `canceled`) old enough. Terminal jobs carry a `finished` timestamp;
+pruning uses it, falling back to `created` for rows written before the column
+existed. Deletion is permanent: export first if you need an audit trail. CLI:
+`replay-all`, `prune --state S --older-than SECONDS`. API: `POST /jobs/replay-all`,
+`POST /jobs/prune`.
+- Older databases upgrade in place (new state, `cancel_requested`, `replays`,
+`finished`; tested).
 - Three allowlisted deterministic tasks (`durable_jobs/tasks.py`): `sum_numbers`,
 `word_count` (text up to 100,000 chars) and `pause` (sleeps up to 30 s, a stand-in
 for slow work). No arbitrary import, shell, network or user-supplied code execution.
@@ -89,7 +98,8 @@ requested (job becomes `canceled`). A child that exits non-zero is recorded as a
 alone. Submit with `submit --task pause --key K 20`.
 - Loopback-only JSON HTTP API (`serve --port`, stdlib): `POST /jobs`
 (validated submit, idempotent by key), `GET /jobs/ID`, `GET /jobs?state=&limit=`,
-`GET /counts`, `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`. Binds 127.0.0.1
+`GET /counts`, `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
+`POST /jobs/replay-all`, `POST /jobs/prune`. Binds 127.0.0.1
 only, no auth or TLS, 256KiB body cap, strict JSON (NaN/Infinity rejected),
 unknown fields rejected. Errors are static type names plus validator messages;
 unknown ids are 404 without echoing the id. The API manages job records only:
@@ -118,16 +128,19 @@ kills its child on cancel, but a task's already-performed external effects are n
 check behaviour, not precision, and the supervisor polls every 50 ms.
 
 The HTTP API is loopback-only with no authentication, rate limiting or TLS;
-exposing it to a network would let anyone submit or cancel jobs. It adds no
-new execution capability: workers remain separate CLI processes. Still no
-bulk replay, automatic heartbeat thread, dead-letter retention or alerts, metrics, scheduler,
-priority queue, retention or production deployment yet. Dead jobs can be
+exposing it to a network would let anyone submit or cancel, replay or prune
+jobs. It adds no new execution capability: workers remain separate CLI
+processes. Pruning is manual and destructive; there is no archive table or
+scheduled automatic pruning. Still no
+automatic heartbeat thread, alerts, metrics, scheduler,
+priority queue or production deployment yet. Dead jobs can be
 inspected with status. A stuck process is recovered after its lease expires
-and another claim runs. Only the one Day-1 to Day-2 migration exists.
+and another claim runs. The migrations are Day-1 to Day-2 and the incremental
+columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 71 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 82 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite
