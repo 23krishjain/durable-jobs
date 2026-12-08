@@ -194,6 +194,29 @@ class ServerTests(unittest.TestCase):
                      {'state': 'dead', 'older_than': 1, 'extra': 1}):
             self.assertEqual(self.request('POST', '/jobs/prune', body=body)[0], 400, body)
 
+    def test_export_endpoint_streams_jsonl(self):
+        dead = self.submit(key='a', max_attempts=1)[1]['id']
+        self.drive_dead(dead)
+        done = self.submit(key='b')[1]['id']
+        job = self.queue.claim(lease_seconds=30)
+        self.queue.complete(done, job['token'], {'total': 6})
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        conn.request('GET', '/jobs/export')
+        response = conn.getresponse()
+        body = response.read().decode()
+        ctype = response.getheader('Content-Type')
+        conn.close()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(ctype, 'application/x-ndjson')
+        rows = [json.loads(line) for line in body.splitlines() if line.strip()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({r['state'] for r in rows}, {'dead', 'succeeded'})
+        self.assertNotIn('token', rows[0])
+        status, data = self.request('GET', '/jobs/export?state=dead')
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request('GET', '/jobs/export?state=queued')[0], 400)
+        self.assertEqual(self.request('GET', '/jobs/export?older_than=nope')[0], 400)
+
     def test_unknown_routes_404(self):
         self.assertEqual(self.request('GET', '/nope')[0], 404)
         self.assertEqual(self.request('POST', '/nope')[0], 404)

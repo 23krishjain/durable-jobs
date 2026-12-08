@@ -33,6 +33,12 @@ def main():
     prune.add_argument('--state', required=True, choices=['succeeded', 'dead', 'canceled'])
     prune.add_argument('--older-than', type=float, required=True,
                        help='Seconds since the job finished (or was created, for pre-Day-6 rows)')
+    prune.add_argument('--export', metavar='JSONL',
+                       help='Archive the matching jobs to this file before deleting')
+    exp = sub.add_parser('export', help='Write terminal jobs to a JSONL file, oldest first')
+    exp.add_argument('out', metavar='JSONL')
+    exp.add_argument('--state', choices=['succeeded', 'dead', 'canceled'])
+    exp.add_argument('--older-than', type=float, default=0)
     serve = sub.add_parser('serve', help='Loopback-only JSON API (manages jobs, never runs attempts)')
     serve.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
@@ -60,7 +66,11 @@ def main():
     elif args.command == 'replay-all':
         print(json.dumps({'replayed': queue.replay_all(max_attempts=args.max_attempts)}))
     elif args.command == 'prune':
-        print(json.dumps({'pruned': queue.prune(args.state, older_than=args.older_than)}))
+        print(json.dumps({'pruned': queue.prune(args.state, older_than=args.older_than,
+                                                export_to=args.export)}))
+    elif args.command == 'export':
+        print(json.dumps({'exported': queue.export_terminal(args.out, args.state,
+                                                            older_than=args.older_than)}))
     elif args.command == 'cancel':
         print(queue.cancel(args.id))
     elif args.command == 'serve':

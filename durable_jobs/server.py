@@ -41,6 +41,14 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             self.end_headers()
             self.wfile.write(body)
 
+        def _text(self, code, body, content_type):
+            data = body.encode()
+            self.send_response(code)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def _error(self, exc):
             if isinstance(exc, KeyError):
                 self._json(404, {'error': 'NotFound'})
@@ -93,6 +101,20 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             try:
                 if path == '/counts':
                     self._json(200, queue.counts())
+                elif path == '/jobs/export':
+                    state = params.get('state', [None])[0]
+                    raw_age = params.get('older_than', ['0'])[0]
+                    try:
+                        older_than = float(raw_age)
+                    except ValueError:
+                        raise ValueError('older_than must be a number of seconds')
+                    import tempfile
+                    with tempfile.TemporaryDirectory() as tmp:
+                        out = str(tmp) + '/export.jsonl'
+                        queue.export_terminal(out, state, older_than=older_than)
+                        with open(out) as stream:
+                            body = stream.read()
+                    self._text(200, body, 'application/x-ndjson')
                 elif path == '/jobs':
                     state = params.get('state', [None])[0]
                     raw_limit = params.get('limit', ['50'])[0]

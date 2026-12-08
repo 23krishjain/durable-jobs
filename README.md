@@ -80,9 +80,14 @@ dead job in one transaction (same non-idempotency caveat), and
 `prune(state, older_than=)` permanently deletes terminal jobs (`succeeded`,
 `dead`, `canceled`) old enough. Terminal jobs carry a `finished` timestamp;
 pruning uses it, falling back to `created` for rows written before the column
-existed. Deletion is permanent: export first if you need an audit trail. CLI:
-`replay-all`, `prune --state S --older-than SECONDS`. API: `POST /jobs/replay-all`,
-`POST /jobs/prune`.
+existed. Deletion is permanent. Archiving is built in:
+`export_terminal(path, state, older_than=)` writes matching terminal jobs to a
+JSONL file (parsed payload/result, finished time, trimmed error, never lease
+tokens), and `prune(..., export_to=PATH)` archives exactly the rows it is
+about to delete first, so a crash between leaves a duplicate archive, never a
+lost job. CLI: `replay-all`, `export OUT.jsonl [--state S] [--older-than SEC]`,
+`prune --state S --older-than SECONDS [--export OUT.jsonl]`. API: `POST /jobs/replay-all`,
+`POST /jobs/prune`, `GET /jobs/export`.
 - Older databases upgrade in place (new state, `cancel_requested`, `replays`,
 `finished`; tested).
 - Three allowlisted deterministic tasks (`durable_jobs/tasks.py`): `sum_numbers`,
@@ -98,7 +103,7 @@ requested (job becomes `canceled`). A child that exits non-zero is recorded as a
 alone. Submit with `submit --task pause --key K 20`.
 - Loopback-only JSON HTTP API (`serve --port`, stdlib): `POST /jobs`
 (validated submit, idempotent by key), `GET /jobs/ID`, `GET /jobs?state=&limit=`,
-`GET /counts`, `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
+`GET /counts`, `GET /jobs/export`, `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
 `POST /jobs/replay-all`, `POST /jobs/prune`. Binds 127.0.0.1
 only, no auth or TLS, 256KiB body cap, strict JSON (NaN/Infinity rejected),
 unknown fields rejected. Errors are static type names plus validator messages;
@@ -130,8 +135,11 @@ check behaviour, not precision, and the supervisor polls every 50 ms.
 The HTTP API is loopback-only with no authentication, rate limiting or TLS;
 exposing it to a network would let anyone submit or cancel, replay or prune
 jobs. It adds no new execution capability: workers remain separate CLI
-processes. Pruning is manual and destructive; there is no archive table or
-scheduled automatic pruning. Still no
+processes. Pruning is manual and destructive; archiving is a separate export
+step (JSONL, oldest first) or the prune `--export` flag, not an automatic
+archive table. The API export is a streaming GET (`/jobs/export`,
+`application/x-ndjson`); the HTTP prune takes no server-side file path on
+purpose. Still no compression/rotation, importing archives back,
 automatic heartbeat thread, alerts, metrics, scheduler,
 priority queue or production deployment yet. Dead jobs can be
 inspected with status. A stuck process is recovered after its lease expires
@@ -140,7 +148,7 @@ columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 82 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 88 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite

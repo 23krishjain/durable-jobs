@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import math
+from pathlib import Path
 import sqlite3
 import time
 import uuid
@@ -257,15 +258,83 @@ class Queue:
 
     TERMINAL = ('succeeded', 'dead', 'canceled')
 
-    def prune(self, state, *, older_than):
-        """Delete terminal jobs whose finished time (or created, for rows
-        written before the finished column existed) is at least older_than
-        seconds in the past. Returns how many were deleted. Deletion is
-        permanent: payloads, results and errors are gone."""
+    @staticmethod
+    def _nonnegative(value, name):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or value < 0:
+            raise ValueError(name + ' must be a non-negative finite number')
+
+    def _terminal_rows(self, con, state, older_than):
+        """Terminal rows matching the filters, oldest first. Age uses finished,
+        falling back to created for rows written before the finished column."""
+        if state is not None and state not in self.TERMINAL:
+            raise ValueError('state must be one of %s' % (self.TERMINAL,))
+        self._nonnegative(older_than, 'older_than')
+        cutoff = self._now() - older_than
+        sql = 'SELECT * FROM jobs WHERE state IN (%s) AND COALESCE(finished, created) <= ?' % (
+            ','.join('?' * len(self.TERMINAL)) if state is None else '?')
+        args = (tuple(self.TERMINAL) if state is None else (state,)) + (cutoff,)
+        return con.execute(sql + ' ORDER BY created, id', args).fetchall()
+
+    @staticmethod
+    def _record(row):
+        """A job row as an exportable dict: parsed payload/result, no lease token."""
+        out = dict(row)
+        out.pop('token', None)
+        out['cancel_requested'] = bool(out['cancel_requested'])
+        out['payload'] = json.loads(out['payload'])
+        out['result'] = json.loads(out['result']) if out['result'] is not None else None
+        return out
+
+    @staticmethod
+    def _write_jsonl(path, records):
+        """Atomically write records as JSONL. Parent directory must exist."""
+        import os
+        import tempfile
+        target = Path(path)
+        if not target.parent.is_dir():
+            raise ValueError('export directory does not exist')
+        fd, tmpname = tempfile.mkstemp(dir=str(target.parent), prefix='.export-')
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                for record in records:
+                    stream.write(json.dumps(record, sort_keys=True) + '\n')
+            os.replace(tmpname, target)
+        except BaseException:
+            try:
+                os.unlink(tmpname)
+            except OSError:
+                pass
+            raise
+
+    def export_terminal(self, path, state=None, *, older_than=0):
+        """Write matching terminal jobs to a JSONL file, oldest first.
+        Returns how many were exported."""
+        with self._transaction() as con:
+            rows = self._terminal_rows(con, state, older_than)
+        self._write_jsonl(path, [self._record(r) for r in rows])
+        return len(rows)
+
+    def prune(self, state, *, older_than, export_to=None):
+        """Delete terminal jobs old enough. With export_to, the matching rows
+        are archived to a JSONL file first: export happens before deletion, so
+        a crash between them leaves the jobs in the database with a duplicate
+        archive, never lost. Deletion is permanent once it runs."""
         if state not in self.TERMINAL:
             raise ValueError('state must be one of %s' % (self.TERMINAL,))
         positive(older_than, 'older_than')
         cutoff = self._now() - older_than
+        if export_to is not None:
+            with self._transaction() as con:
+                rows = self._terminal_rows(con, state, older_than)
+            self._write_jsonl(export_to, [self._record(r) for r in rows])
+            ids = [r['id'] for r in rows]
+            if not ids:
+                return 0
+            with self._transaction() as con:
+                cur = con.execute('DELETE FROM jobs WHERE id IN (%s)' %
+                                  ','.join('?' * len(ids)), ids)
+            return cur.rowcount
         with self._transaction() as con:
             cur = con.execute('DELETE FROM jobs WHERE state=? AND COALESCE(finished, created) <= ?',
                               (state, cutoff))

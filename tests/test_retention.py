@@ -67,7 +67,12 @@ class ReplayAllTests(Base):
         a, b = self.kill('a'), self.kill('b')
         queued = self.job('c')
         done = self.job('d')
-        j = self.q.claim()
+        # Fixed clock ties created/available; claim the intended job by looping.
+        while True:
+            j = self.q.claim()
+            if j['id'] == done:
+                break
+            self.q.fail(j['id'], j['token'], retry_delay=1000, reason='not this one')
         self.q.complete(done, j['token'], {'total': 1})
         self.assertEqual(self.q.replay_all(), 2)
         self.assertEqual(self.q.get(a)['state'], 'queued')
@@ -116,8 +121,7 @@ class PruneTests(Base):
         self.now += 10_000
         self.assertEqual(self.q.prune('dead', older_than=100), 1)
 
-    def test_day_five_database_gains_finished_column(self):
-        # Simulate a Day-5 database: replays column, no finished column.
+    def test_day_five_database_gains_finished_column(self):        # Simulate a Day-5 database: replays column, no finished column.
         other = Path(self.tmp.name) / 'old.db'
         with sqlite3.connect(other) as con:
             con.execute('''CREATE TABLE jobs (
@@ -133,6 +137,75 @@ class PruneTests(Base):
         ident = q.submit('sum_numbers', {'numbers': [1]}, key='k')
         self.assertIn('finished', q.get(ident))
         self.assertIsNone(q.get(ident)['finished'])
+
+
+class ExportTests(Base):
+    def out(self):
+        return str(Path(self.tmp.name) / 'archive.jsonl')
+
+    def read_jsonl(self, path):
+        import json
+        with open(path) as stream:
+            return [json.loads(line) for line in stream if line.strip()]
+
+    def test_export_writes_all_terminal_states_oldest_first(self):
+        dead = self.kill('a')                       # created+finished 100
+        self.now = 200.
+        done = self.job('b')
+        j = self.q.claim()
+        self.q.complete(done, j['token'], {'total': 1})
+        self.now = 300.                             # break the created tie
+        canceled = self.job('c')
+        self.q.cancel(canceled)
+        queued = self.job('d')
+        self.assertEqual(self.q.export_terminal(self.out()), 3)
+        rows = self.read_jsonl(self.out())
+        self.assertEqual([r['state'] for r in rows], ['dead', 'succeeded', 'canceled'])
+        self.assertEqual(rows[0]['id'], dead)
+        self.assertEqual(rows[1]['result'], {'total': 1})
+        self.assertEqual(rows[1]['payload'], {'numbers': [1]})
+        self.assertNotIn('token', rows[0])
+        self.assertIsInstance(rows[2]['cancel_requested'], bool)
+        self.assertEqual(self.q.get(queued)['state'], 'queued')  # untouched
+
+    def test_export_filters_by_state_and_age(self):
+        self.kill('a')                              # finished 100
+        self.now = 200.
+        self.kill('b')                              # finished 200
+        done = self.job('c')
+        j = self.q.claim()
+        self.q.complete(done, j['token'], {'total': 1})
+        self.assertEqual(self.q.export_terminal(self.out(), 'dead', older_than=50), 1)
+        rows = self.read_jsonl(self.out())
+        self.assertEqual(len(rows), 1)
+
+    def test_export_validation(self):
+        for bad in ('queued', 'running'):
+            with self.assertRaises(ValueError):
+                self.q.export_terminal(self.out(), bad)
+        for bad in (-1, float('nan'), '60'):
+            with self.assertRaises(ValueError):
+                self.q.export_terminal(self.out(), older_than=bad)
+        with self.assertRaises(ValueError):  # missing directory
+            self.q.export_terminal(str(Path(self.tmp.name) / 'nope' / 'x.jsonl'))
+        self.assertEqual(self.q.export_terminal(self.out()), 0)  # empty archive
+        self.assertEqual(self.read_jsonl(self.out()), [])
+
+    def test_prune_with_export_archives_exactly_what_it_deletes(self):
+        old = self.kill('a')                        # finished 100
+        self.now = 200.
+        recent = self.kill('b')                     # finished 200
+        archive = self.out()
+        self.assertEqual(self.q.prune('dead', older_than=50, export_to=archive), 1)
+        rows = self.read_jsonl(archive)
+        self.assertEqual([r['id'] for r in rows], [old])
+        with self.assertRaises(KeyError):
+            self.q.get(old)
+        self.assertEqual(self.q.get(recent)['state'], 'dead')
+
+    def test_prune_with_export_and_no_matches_writes_empty_archive(self):
+        self.assertEqual(self.q.prune('dead', older_than=1, export_to=self.out()), 0)
+        self.assertEqual(self.read_jsonl(self.out()), [])
 
 
 if __name__ == '__main__':
