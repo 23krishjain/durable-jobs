@@ -42,7 +42,7 @@ class Queue:
                 attempts INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
                 available REAL NOT NULL, lease_until REAL, token TEXT,
                 result TEXT, error TEXT, created REAL NOT NULL,
-                cancel_requested INTEGER NOT NULL DEFAULT 0)''')
+                cancel_requested INTEGER NOT NULL DEFAULT 0, run_at REAL)''')
             self._migrate(con)
             con.execute('CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available)')
 
@@ -60,9 +60,9 @@ class Queue:
                 attempts INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
                 available REAL NOT NULL, lease_until REAL, token TEXT,
                 result TEXT, error TEXT, created REAL NOT NULL,
-                cancel_requested INTEGER NOT NULL DEFAULT 0)''')
+                cancel_requested INTEGER NOT NULL DEFAULT 0, run_at REAL)''')
             con.execute('''INSERT INTO jobs SELECT id,idem,task,payload,state,attempts,max_attempts,
-                available,lease_until,token,result,error,created,0 FROM jobs_old''')
+                available,lease_until,token,result,error,created,0,NULL FROM jobs_old''')
             con.execute('DROP TABLE jobs_old')
         cols = [r[1] for r in con.execute('PRAGMA table_info(jobs)')]
         if 'replays' not in cols:
@@ -72,6 +72,11 @@ class Queue:
             # terminal jobs written before this column existed; pruning falls
             # back to created for those (documented in README/day-06).
             con.execute('ALTER TABLE jobs ADD COLUMN finished REAL')
+        if 'run_at' not in cols:
+            # Earliest time the job may be claimed (the scheduling column).
+            # Rows written before it existed were all claimable at creation.
+            con.execute('ALTER TABLE jobs ADD COLUMN run_at REAL')
+            con.execute('UPDATE jobs SET run_at=created WHERE run_at IS NULL')
         con.execute('CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available)')
 
     @contextmanager
@@ -103,25 +108,49 @@ class Queue:
             raise ValueError('JSON exceeds 64KiB')
         return encoded
 
-    def submit(self, task, payload, *, key, max_attempts=3):
+    def submit(self, task, payload, *, key, max_attempts=3, run_at=None, delay=None):
+        """Enqueue a job. `run_at` (absolute epoch seconds) or `delay` (seconds
+        from now) makes it a scheduled job: no worker can claim it before that
+        time. Give at most one of the two; neither means claimable at once.
+
+        A duplicate submit with the same key returns the existing job and does
+        NOT move its schedule, so a retried request cannot silently postpone
+        work. Re-submitting a key as immediate when it is scheduled (or the
+        reverse) is a Conflict rather than a silent mismatch."""
         if not isinstance(task, str) or not task or len(task) > 100:
             raise ValueError('task must be 1-100 characters')
         if not isinstance(key, str) or not key or len(key) > 200:
             raise ValueError('key must be 1-200 characters')
         if type(max_attempts) is not int or not 1 <= max_attempts <= 20:
             raise ValueError('max_attempts must be 1-20')
+        if run_at is not None and delay is not None:
+            raise ValueError('give run_at or delay, not both')
         body, now = self._json(payload), self._now()
+        due = now
+        if delay is not None:
+            self._nonnegative(delay, 'delay')
+            due = now + float(delay)
+        elif run_at is not None:
+            if isinstance(run_at, bool) or not isinstance(run_at, (int, float)) \
+                    or not math.isfinite(run_at):
+                raise ValueError('run_at must be a finite number of epoch seconds')
+            due = max(now, float(run_at))
+        scheduled = due > now
         with self._transaction() as con:
             old = con.execute('SELECT * FROM jobs WHERE idem=?', (key,)).fetchone()
             if old:
                 if (old['task'], old['payload'], old['max_attempts']) != (task, body, max_attempts):
                     raise Conflict('idempotency key already names a different request')
+                was_scheduled = (old['run_at'] or old['created']) > old['created']
+                if was_scheduled != scheduled:
+                    raise Conflict('idempotency key already names an %s job' %
+                                   ('scheduled' if was_scheduled else 'immediate'))
                 return old['id']
             ident = str(uuid.uuid4())
             con.execute('''INSERT INTO jobs
-                (id,idem,task,payload,state,attempts,max_attempts,available,created)
-                VALUES (?,?,?,?,'queued',0,?,?,?)''',
-                (ident, key, task, body, max_attempts, now, now))
+                (id,idem,task,payload,state,attempts,max_attempts,available,created,run_at)
+                VALUES (?,?,?,?,'queued',0,?,?,?,?)''',
+                (ident, key, task, body, max_attempts, due, now, due))
             return ident
 
     def claim(self, *, lease_seconds=30):
@@ -212,7 +241,8 @@ class Queue:
             raise ValueError('state must be one of %s' % (STATES,))
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError('limit must be 1-500')
-        sql = 'SELECT id,task,state,attempts,max_attempts,replays,error,created,finished FROM jobs'
+        sql = ('SELECT id,task,state,attempts,max_attempts,replays,error,created,finished,run_at'
+               ' FROM jobs')
         args = []
         if state:
             sql += ' WHERE state=?'
@@ -220,6 +250,17 @@ class Queue:
         with self._transaction() as con:
             rows = con.execute(sql + ' ORDER BY created DESC,id LIMIT ?', (*args, limit)).fetchall()
         return [dict(r) for r in rows]
+
+    def next_available_in(self):
+        """Seconds until the next queued job may be claimed, or None when no job
+        is queued. A poller can sleep this long instead of spinning; a due job
+        reports 0."""
+        now = self._now()
+        with self._transaction() as con:
+            row = con.execute("SELECT MIN(available) FROM jobs WHERE state='queued'").fetchone()
+        if row is None or row[0] is None:
+            return None
+        return max(0.0, float(row[0]) - now)
 
     def counts(self):
         with self._transaction() as con:

@@ -27,6 +27,9 @@ python -m durable_jobs --db demo.sqlite3 submit --key example 10 20 30
 # Copy the printed job ID, then:
 python -m durable_jobs --db demo.sqlite3 work-once
 python -m durable_jobs --db demo.sqlite3 status JOB_ID
+# A job that must not run yet:
+python -m durable_jobs --db demo.sqlite3 submit --key later --task word_count hello --delay 600
+python -m durable_jobs --db demo.sqlite3 next
 ```
 
 Or manage jobs over the loopback JSON API (it never runs attempts; workers
@@ -88,8 +91,19 @@ about to delete first, so a crash between leaves a duplicate archive, never a
 lost job. CLI: `replay-all`, `export OUT.jsonl [--state S] [--older-than SEC]`,
 `prune --state S --older-than SECONDS [--export OUT.jsonl]`. API: `POST /jobs/replay-all`,
 `POST /jobs/prune`, `GET /jobs/export`.
+- Scheduled (delayed) jobs: `submit(..., run_at=EPOCH)` or `submit(..., delay=SECONDS)`
+sets the earliest time a worker may claim the job; `available` is set to that
+time, so a delayed job is skipped by `claim` until it is due and retries after a
+failed run use the normal retry delay rather than waiting for the schedule again.
+A duplicate submit of the same key never moves an existing schedule, and
+re-submitting a key as immediate when it is scheduled (or the reverse) raises
+`Conflict`. `next_available_in()` reports the seconds until the next queued job
+may run (`None` when nothing is queued), so a poller can sleep instead of
+spinning. CLI: `submit ... --delay SECONDS` or `submit ... --at 2026-12-10T21:00:00`
+(local time when no offset is given), `next`. API: `run_at`/`delay` on
+`POST /jobs`, `GET /jobs/next`.
 - Older databases upgrade in place (new state, `cancel_requested`, `replays`,
-`finished`; tested).
+`finished`, `run_at`; tested).
 - Three allowlisted deterministic tasks (`durable_jobs/tasks.py`): `sum_numbers`,
 `word_count` (text up to 100,000 chars) and `pause` (sleeps up to 30 s, a stand-in
 for slow work). No arbitrary import, shell, network or user-supplied code execution.
@@ -103,7 +117,8 @@ requested (job becomes `canceled`). A child that exits non-zero is recorded as a
 alone. Submit with `submit --task pause --key K 20`.
 - Loopback-only JSON HTTP API (`serve --port`, stdlib): `POST /jobs`
 (validated submit, idempotent by key), `GET /jobs/ID`, `GET /jobs?state=&limit=`,
-`GET /counts`, `GET /jobs/export`, `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
+`GET /counts`, `GET /jobs/export`, `GET /jobs/next`, `POST /jobs/ID/cancel`,
+`POST /jobs/ID/replay`,
 `POST /jobs/replay-all`, `POST /jobs/prune`. Binds 127.0.0.1
 only, no auth or TLS, 256KiB body cap, strict JSON (NaN/Infinity rejected),
 unknown fields rejected. Errors are static type names plus validator messages;
@@ -139,16 +154,17 @@ processes. Pruning is manual and destructive; archiving is a separate export
 step (JSONL, oldest first) or the prune `--export` flag, not an automatic
 archive table. The API export is a streaming GET (`/jobs/export`,
 `application/x-ndjson`); the HTTP prune takes no server-side file path on
-purpose. Still no compression/rotation, importing archives back,
-automatic heartbeat thread, alerts, metrics, scheduler,
-priority queue or production deployment yet. Dead jobs can be
+purpose. Delayed jobs are one-shot: there is no recurring/cron schedule,
+calendar of future runs or priority queue. Still no compression/rotation,
+importing archives back, automatic heartbeat thread, alerts, metrics or
+production deployment yet. Dead jobs can be
 inspected with status. A stuck process is recovered after its lease expires
 and another claim runs. The migrations are Day-1 to Day-2 and the incremental
 columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 88 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 106 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite

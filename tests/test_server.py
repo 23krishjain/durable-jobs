@@ -223,6 +223,39 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/jobs/x/y')[0], 404)
         self.assertEqual(self.request('POST', '/jobs/x/cancelextra')[0], 404)
 
+    def test_scheduled_submit_and_next(self):
+        status, data = self.request('POST', '/jobs', {'key': 's1', 'task': 'sum_numbers',
+                                                     'payload': {'numbers': [1]}, 'delay': 120})
+        self.assertEqual(status, 201)
+        self.assertAlmostEqual(data['run_at'] - self.queue.get(data['id'])['created'], 120, places=3)
+        self.assertIsNone(self.queue.claim())
+        status, nextup = self.request('GET', '/jobs/next')
+        self.assertEqual(status, 200)
+        self.assertGreater(nextup['next_in_seconds'], 100)
+        status, job = self.request('GET', '/jobs/' + data['id'])
+        self.assertEqual(status, 200)
+        self.assertEqual(job['run_at'], data['run_at'])
+
+    def test_run_at_in_the_past_is_accepted(self):
+        status, data = self.request('POST', '/jobs', {'key': 's2', 'task': 'sum_numbers',
+                                                     'payload': {'numbers': [1]}, 'run_at': 1})
+        self.assertEqual(status, 201)
+        self.assertIsNotNone(self.queue.claim())
+
+    def test_scheduling_rejects_bad_input(self):
+        base = {'key': 's3', 'task': 'sum_numbers', 'payload': {'numbers': [1]}}
+        self.assertEqual(self.request('POST', '/jobs', dict(base, delay=1, run_at=2))[0], 400)
+        self.assertEqual(self.request('POST', '/jobs', dict(base, delay=-1))[0], 400)
+        self.assertEqual(self.request('POST', '/jobs', dict(base, delay='soon'))[0], 400)
+        self.assertEqual(self.request('POST', '/jobs', dict(base, delay=None))[0], 201)
+        self.assertEqual(self.request('POST', '/jobs', dict(base, key='s4', run_at=None))[0], 201)
+        self.assertEqual(self.request('POST', '/jobs', dict(base, key='s5', wait=5))[0], 400)
+
+    def test_next_with_nothing_queued(self):
+        status, data = self.request('GET', '/jobs/next')
+        self.assertEqual(status, 200)
+        self.assertIsNone(data['next_in_seconds'])
+
     def test_server_never_runs_attempts(self):
         self.submit()
         status, data = self.request('GET', '/counts')

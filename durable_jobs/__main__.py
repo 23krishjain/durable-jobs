@@ -1,7 +1,19 @@
 import argparse
+from datetime import datetime
 import json
 from .queue import Queue
 from .worker import run_one, run_supervised, validate
+
+
+def parse_at(text):
+    """ISO 8601 to epoch seconds. A time without an offset is read as local time."""
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise SystemExit('--at must be an ISO 8601 time such as 2026-12-10T21:00:00')
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.timestamp()
 
 
 def main():
@@ -12,6 +24,10 @@ def main():
     submit.add_argument('--key', required=True)
     submit.add_argument('--task', default='sum_numbers', choices=['sum_numbers', 'word_count', 'pause'])
     submit.add_argument('values', nargs='*', help='ints for sum_numbers, words for word_count, one number of seconds for pause')
+    submit.add_argument('--delay', type=float, metavar='SECONDS',
+                        help='Do not run before this many seconds from now')
+    submit.add_argument('--at', metavar='ISO8601',
+                        help='Do not run before this local time, e.g. 2026-12-10T21:00:00')
     status = sub.add_parser('status')
     status.add_argument('id')
     cancel = sub.add_parser('cancel')
@@ -21,6 +37,7 @@ def main():
     sup.add_argument('--timeout', type=float, default=10)
     sup.add_argument('--lease', type=float, default=30)
     sub.add_parser('counts')
+    sub.add_parser('next', help='Seconds until the next queued job may be claimed')
     lst = sub.add_parser('list')
     lst.add_argument('--state')
     lst.add_argument('--limit', type=int, default=50)
@@ -53,11 +70,16 @@ def main():
                 parser.error('pause takes exactly one number of seconds')
             payload = {'seconds': float(args.values[0])}
         validate(args.task, payload)
-        print(queue.submit(args.task, payload, key=args.key))
+        if args.delay is not None and args.at is not None:
+            parser.error('give --delay or --at, not both')
+        run_at = parse_at(args.at) if args.at else None
+        print(queue.submit(args.task, payload, key=args.key, run_at=run_at, delay=args.delay))
     elif args.command == 'status':
         print(json.dumps(queue.get(args.id), indent=2))
     elif args.command == 'counts':
         print(json.dumps(queue.counts()))
+    elif args.command == 'next':
+        print(json.dumps({'next_in_seconds': queue.next_available_in()}))
     elif args.command == 'list':
         print(json.dumps(queue.list_jobs(args.state, limit=args.limit), indent=2))
     elif args.command == 'replay':

@@ -115,6 +115,8 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
                         with open(out) as stream:
                             body = stream.read()
                     self._text(200, body, 'application/x-ndjson')
+                elif path == '/jobs/next':
+                    self._json(200, {'next_in_seconds': queue.next_available_in()})
                 elif path == '/jobs':
                     state = params.get('state', [None])[0]
                     raw_limit = params.get('limit', ['50'])[0]
@@ -138,15 +140,17 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
                     data = self._body()
                     if data is None:
                         return
-                    unknown = set(data) - {'key', 'task', 'payload', 'max_attempts'}
+                    unknown = set(data) - {'key', 'task', 'payload', 'max_attempts',
+                                            'run_at', 'delay'}
                     if unknown:
                         raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
                     if 'key' not in data or 'task' not in data or 'payload' not in data:
                         raise ValueError('key, task and payload are required')
                     validate(data['task'], data['payload'])
                     ident = queue.submit(data['task'], data['payload'], key=data['key'],
-                                         max_attempts=data.get('max_attempts', 3))
-                    self._json(201, {'id': ident})
+                                         max_attempts=data.get('max_attempts', 3),
+                                         run_at=data.get('run_at'), delay=data.get('delay'))
+                    self._json(201, {'id': ident, 'run_at': queue.get(ident)['run_at']})
                 else:
                     parts = [p for p in path.split('/') if p]
                     if parts == ['jobs', 'replay-all']:
