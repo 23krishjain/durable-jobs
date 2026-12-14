@@ -101,6 +101,9 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             try:
                 if path == '/counts':
                     self._json(200, queue.counts())
+                elif path == '/metrics':
+                    from .metrics import CONTENT_TYPE, render
+                    self._text(200, render(queue.metrics()), CONTENT_TYPE)
                 elif path == '/jobs/export':
                     state = params.get('state', [None])[0]
                     raw_age = params.get('older_than', ['0'])[0]

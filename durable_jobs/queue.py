@@ -251,6 +251,27 @@ class Queue:
             rows = con.execute(sql + ' ORDER BY created DESC,id LIMIT ?', (*args, limit)).fetchall()
         return [dict(r) for r in rows]
 
+    def metrics(self):
+        """Read-only gauges for monitoring. Aggregates only: no ids, payloads,
+        results or error text, so nothing here can leak job content."""
+        import os
+        now = self._now()
+        with self._transaction() as con:
+            found = dict(con.execute('SELECT state,count(*) FROM jobs GROUP BY state').fetchall())
+            row = con.execute("SELECT MIN(created), MIN(available) FROM jobs "
+                              "WHERE state='queued'").fetchone()
+        jobs = {state: found.get(state, 0) for state in STATES}
+        oldest = due = None
+        if row is not None and row[0] is not None:
+            oldest = max(0.0, now - float(row[0]))
+            due = max(0.0, float(row[1]) - now)
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            size = 0
+        return {'jobs': jobs, 'oldest_queued_seconds': oldest,
+                'next_due_seconds': due, 'database_bytes': size}
+
     def next_available_in(self):
         """Seconds until the next queued job may be claimed, or None when no job
         is queued. A poller can sleep this long instead of spinning; a due job

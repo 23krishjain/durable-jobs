@@ -217,6 +217,31 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/jobs/export?state=queued')[0], 400)
         self.assertEqual(self.request('GET', '/jobs/export?older_than=nope')[0], 400)
 
+    def test_metrics_endpoint_is_prometheus_text(self):
+        self.submit()
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        conn.request('GET', '/metrics')
+        response = conn.getresponse()
+        body = response.read().decode()
+        content_type = response.getheader('Content-Type')
+        conn.close()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(content_type.startswith('text/plain; version=0.0.4'))
+        self.assertIn('# TYPE durable_jobs_jobs gauge', body)
+        self.assertIn('durable_jobs_jobs{state="queued"} 1', body)
+        self.assertIn('durable_jobs_database_bytes ', body)
+
+    def test_metrics_never_echo_job_content(self):
+        status, data = self.request('POST', '/jobs', {'key': 'secret-key', 'task': 'word_count',
+                                                     'payload': {'text': 'private-document-text'}})
+        self.assertEqual(status, 201)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        conn.request('GET', '/metrics')
+        body = conn.getresponse().read().decode()
+        conn.close()
+        for leaked in ('private-document-text', data['id'], 'secret-key', 'word_count'):
+            self.assertNotIn(leaked, body)
+
     def test_unknown_routes_404(self):
         self.assertEqual(self.request('GET', '/nope')[0], 404)
         self.assertEqual(self.request('POST', '/nope')[0], 404)

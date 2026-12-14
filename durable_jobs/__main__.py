@@ -38,6 +38,7 @@ def main():
     sup.add_argument('--lease', type=float, default=30)
     sub.add_parser('counts')
     sub.add_parser('next', help='Seconds until the next queued job may be claimed')
+    sub.add_parser('metrics', help='Prometheus text exposition of queue gauges')
     lst = sub.add_parser('list')
     lst.add_argument('--state')
     lst.add_argument('--limit', type=int, default=50)
@@ -78,6 +79,9 @@ def main():
         print(json.dumps(queue.get(args.id), indent=2))
     elif args.command == 'counts':
         print(json.dumps(queue.counts()))
+    elif args.command == 'metrics':
+        from .metrics import render
+        print(render(queue.metrics()), end='')
     elif args.command == 'next':
         print(json.dumps({'next_in_seconds': queue.next_available_in()}))
     elif args.command == 'list':

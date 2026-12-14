@@ -42,6 +42,7 @@ curl -X POST localhost:8080/jobs -H 'Content-Type: application/json' \
 curl localhost:8080/jobs/JOB_ID
 curl -X POST localhost:8080/jobs/JOB_ID/cancel
 curl localhost:8080/counts
+curl localhost:8080/metrics   # Prometheus text: queue depth, oldest wait, next due
 ```
 
 Expected result is `{"total":60}` and state `succeeded`. Resubmitting the same
@@ -102,6 +103,15 @@ may run (`None` when nothing is queued), so a poller can sleep instead of
 spinning. CLI: `submit ... --delay SECONDS` or `submit ... --at 2026-12-10T21:00:00`
 (local time when no offset is given), `next`. API: `run_at`/`delay` on
 `POST /jobs`, `GET /jobs/next`.
+- Read-only metrics: `metrics()` returns per-state counts, the age of the oldest
+queued job, the seconds until the next queued job may be claimed, and the
+database file size. `durable_jobs/metrics.py` renders them in the Prometheus
+text format with no client library, and `GET /metrics` serves that text
+(`text/plain; version=0.0.4`). Aggregates only: no job ids, payloads, results or
+error text are exported, so nothing in the exposition can leak job content, and
+no label escaping is needed because every label value is a fixed state name.
+A gauge is omitted, not zeroed, when there is no queued job: "nothing queued" is
+not the same statement as "waited zero seconds". CLI: `metrics`.
 - Older databases upgrade in place (new state, `cancel_requested`, `replays`,
 `finished`, `run_at`; tested).
 - Three allowlisted deterministic tasks (`durable_jobs/tasks.py`): `sum_numbers`,
@@ -117,8 +127,8 @@ requested (job becomes `canceled`). A child that exits non-zero is recorded as a
 alone. Submit with `submit --task pause --key K 20`.
 - Loopback-only JSON HTTP API (`serve --port`, stdlib): `POST /jobs`
 (validated submit, idempotent by key), `GET /jobs/ID`, `GET /jobs?state=&limit=`,
-`GET /counts`, `GET /jobs/export`, `GET /jobs/next`, `POST /jobs/ID/cancel`,
-`POST /jobs/ID/replay`,
+`GET /counts`, `GET /jobs/export`, `GET /jobs/next`, `GET /metrics`,
+`POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
 `POST /jobs/replay-all`, `POST /jobs/prune`. Binds 127.0.0.1
 only, no auth or TLS, 256KiB body cap, strict JSON (NaN/Infinity rejected),
 unknown fields rejected. Errors are static type names plus validator messages;
@@ -155,16 +165,18 @@ step (JSONL, oldest first) or the prune `--export` flag, not an automatic
 archive table. The API export is a streaming GET (`/jobs/export`,
 `application/x-ndjson`); the HTTP prune takes no server-side file path on
 purpose. Delayed jobs are one-shot: there is no recurring/cron schedule,
-calendar of future runs or priority queue. Still no compression/rotation,
-importing archives back, automatic heartbeat thread, alerts, metrics or
-production deployment yet. Dead jobs can be
+calendar of future runs or priority queue. The metrics endpoint is a gauge
+snapshot for a local scraper, not a metrics pipeline: no histograms, no
+per-task labels, no retention, and nothing here has been run against a real
+Prometheus server. Still no compression/rotation, importing archives back,
+automatic heartbeat thread, alerting or production deployment yet. Dead jobs can be
 inspected with status. A stuck process is recovered after its lease expires
 and another claim runs. The migrations are Day-1 to Day-2 and the incremental
 columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 106 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 117 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite
