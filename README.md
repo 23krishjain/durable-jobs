@@ -103,6 +103,17 @@ may run (`None` when nothing is queued), so a poller can sleep instead of
 spinning. CLI: `submit ... --delay SECONDS` or `submit ... --at 2026-12-10T21:00:00`
 (local time when no offset is given), `next`. API: `run_at`/`delay` on
 `POST /jobs`, `GET /jobs/next`.
+- Per-task running caps: `set_task_limit(task, n)` keeps at most `n` jobs of
+that task in the `running` state. A job of a capped task is skipped while the
+cap is reached, so `claim` returns the next eligible job (another task) instead
+of blocking or returning nothing; `claim` returns `None` only when no eligible
+job exists. The check is in the same `BEGIN IMMEDIATE` transaction as the claim,
+so two workers cannot both take the last slot, and an expired lease frees its
+slot when the next claim reaps it. Lowering a cap never stops running jobs, it
+only stops new ones. `n = 0` or `None` removes the cap. CLI: `limit-task TASK N`
+and `limits`. API: `GET /limits`, `POST /limits` with `{"task": ..., "limit": n}`.
+This is a concurrency cap, not a rate limit: nothing here limits starts per
+second, and `ratelimit-py` is the separate project for that.
 - Read-only metrics: `metrics()` returns per-state counts, the age of the oldest
 queued job, the seconds until the next queued job may be claimed, and the
 database file size. `durable_jobs/metrics.py` renders them in the Prometheus
@@ -128,7 +139,7 @@ alone. Submit with `submit --task pause --key K 20`.
 - Loopback-only JSON HTTP API (`serve --port`, stdlib): `POST /jobs`
 (validated submit, idempotent by key), `GET /jobs/ID`, `GET /jobs?state=&limit=`,
 `GET /counts`, `GET /jobs/export`, `GET /jobs/next`, `GET /metrics`,
-`POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
+`GET /limits`, `POST /limits`, `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
 `POST /jobs/replay-all`, `POST /jobs/prune`. Binds 127.0.0.1
 only, no auth or TLS, 256KiB body cap, strict JSON (NaN/Infinity rejected),
 unknown fields rejected. Errors are static type names plus validator messages;
@@ -176,7 +187,7 @@ columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 117 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 128 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite

@@ -43,6 +43,9 @@ class Queue:
                 available REAL NOT NULL, lease_until REAL, token TEXT,
                 result TEXT, error TEXT, created REAL NOT NULL,
                 cancel_requested INTEGER NOT NULL DEFAULT 0, run_at REAL)''')
+            con.execute('''CREATE TABLE IF NOT EXISTS task_limits (
+                task TEXT PRIMARY KEY,
+                running_limit INTEGER NOT NULL)''')
             self._migrate(con)
             con.execute('CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available)')
 
@@ -164,7 +167,11 @@ class Queue:
                 token=NULL, lease_until=NULL, available=?, error='lease expired',
                 finished=CASE WHEN cancel_requested OR attempts>=max_attempts THEN ? ELSE finished END
                 WHERE state='running' AND lease_until<=?''', (now, now, now))
-            row = con.execute('''SELECT * FROM jobs WHERE state='queued' AND available<=?
+            row = con.execute('''SELECT * FROM jobs j WHERE state='queued' AND available<=?
+                AND (NOT EXISTS (SELECT 1 FROM task_limits l WHERE l.task=j.task)
+                     OR (SELECT COUNT(*) FROM jobs r
+                         WHERE r.state='running' AND r.task=j.task)
+                        < (SELECT l.running_limit FROM task_limits l WHERE l.task=j.task))
                 ORDER BY available,created,id LIMIT 1''', (now,)).fetchone()
             if row is None:
                 return None
@@ -282,6 +289,34 @@ class Queue:
         if row is None or row[0] is None:
             return None
         return max(0.0, float(row[0]) - now)
+
+    def set_task_limit(self, task, running_limit):
+        """Cap how many jobs of one task may run at the same time. A job of a
+        capped task is left queued (and skipped) while the cap is reached, so the
+        claim returns the next eligible job instead of blocking. A limit of 0 or
+        None removes the cap."""
+        if not isinstance(task, str) or not task or len(task) > 100:
+            raise ValueError('task must be 1-100 characters')
+        with self._transaction() as con:
+            if running_limit is None or (type(running_limit) is int and running_limit == 0):
+                con.execute('DELETE FROM task_limits WHERE task=?', (task,))
+                return
+            if type(running_limit) is not int or not 1 <= running_limit <= 1000:
+                raise ValueError('running_limit must be 1-1000, or None to remove the cap')
+            con.execute('INSERT INTO task_limits (task, running_limit) VALUES (?,?) '
+                        'ON CONFLICT(task) DO UPDATE SET running_limit=excluded.running_limit',
+                        (task, running_limit))
+
+    def task_limits(self):
+        """The caps that are set, as {task: running_limit}."""
+        with self._transaction() as con:
+            return dict(con.execute('SELECT task, running_limit FROM task_limits').fetchall())
+
+    def running_by_task(self):
+        """How many jobs of each task are running now, capped tasks or not."""
+        with self._transaction() as con:
+            return dict(con.execute("SELECT task,count(*) FROM jobs WHERE state='running' "
+                                    "GROUP BY task").fetchall())
 
     def counts(self):
         with self._transaction() as con:

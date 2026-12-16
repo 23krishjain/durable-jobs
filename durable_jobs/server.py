@@ -101,6 +101,9 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             try:
                 if path == '/counts':
                     self._json(200, queue.counts())
+                elif path == '/limits':
+                    self._json(200, {'limits': queue.task_limits(),
+                                     'running': queue.running_by_task()})
                 elif path == '/metrics':
                     from .metrics import CONTENT_TYPE, render
                     self._text(200, render(queue.metrics()), CONTENT_TYPE)
@@ -139,6 +142,18 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             parsed = urlparse(self.path)
             path = parsed.path
             try:
+                if path == '/limits':
+                    data = self._body()
+                    if data is None:
+                        return
+                    unknown = set(data) - {'task', 'limit'}
+                    if unknown:
+                        raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
+                    if 'task' not in data:
+                        raise ValueError('task is required')
+                    queue.set_task_limit(data['task'], data.get('limit'))
+                    self._json(200, {'limits': queue.task_limits()})
+                    return
                 if path == '/jobs':
                     data = self._body()
                     if data is None:

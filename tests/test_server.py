@@ -217,6 +217,29 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/jobs/export?state=queued')[0], 400)
         self.assertEqual(self.request('GET', '/jobs/export?older_than=nope')[0], 400)
 
+    def test_limits_roundtrip(self):
+        status, data = self.request('GET', '/limits')
+        self.assertEqual((status, data), (200, {'limits': {}, 'running': {}}))
+        status, data = self.request('POST', '/limits', {'task': 'sum_numbers', 'limit': 1})
+        self.assertEqual(status, 200)
+        self.assertEqual(data['limits'], {'sum_numbers': 1})
+        self.submit(key='a')
+        self.submit(key='b')
+        self.assertIsNotNone(self.queue.claim())
+        self.assertIsNone(self.queue.claim())
+        status, data = self.request('GET', '/limits')
+        self.assertEqual(data['running'], {'sum_numbers': 1})
+        status, data = self.request('POST', '/limits', {'task': 'sum_numbers', 'limit': None})
+        self.assertEqual((status, data['limits']), (200, {}))
+        self.assertIsNotNone(self.queue.claim())
+
+    def test_limits_validation(self):
+        self.assertEqual(self.request('POST', '/limits', {'limit': 1})[0], 400)
+        self.assertEqual(self.request('POST', '/limits', {'task': 'x', 'limit': 0.5})[0], 400)
+        self.assertEqual(self.request('POST', '/limits', {'task': 'x', 'limit': 1001})[0], 400)
+        self.assertEqual(self.request('POST', '/limits', {'task': 'x', 'limit': 1,
+                                                         'extra': 1})[0], 400)
+
     def test_metrics_endpoint_is_prometheus_text(self):
         self.submit()
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)

@@ -39,6 +39,10 @@ def main():
     sub.add_parser('counts')
     sub.add_parser('next', help='Seconds until the next queued job may be claimed')
     sub.add_parser('metrics', help='Prometheus text exposition of queue gauges')
+    lim = sub.add_parser('limit-task', help='Cap how many jobs of one task may run at once')
+    lim.add_argument('task')
+    lim.add_argument('running_limit', type=int, help='1-1000, or 0 to remove the cap')
+    sub.add_parser('limits', help='Show task caps and how many jobs of each task are running')
     lst = sub.add_parser('list')
     lst.add_argument('--state')
     lst.add_argument('--limit', type=int, default=50)
@@ -79,6 +83,12 @@ def main():
         print(json.dumps(queue.get(args.id), indent=2))
     elif args.command == 'counts':
         print(json.dumps(queue.counts()))
+    elif args.command == 'limit-task':
+        queue.set_task_limit(args.task, args.running_limit)
+        print(json.dumps({'limits': queue.task_limits()}))
+    elif args.command == 'limits':
+        print(json.dumps({'limits': queue.task_limits(),
+                          'running': queue.running_by_task()}, indent=2))
     elif args.command == 'metrics':
         from .metrics import render
         print(render(queue.metrics()), end='')
