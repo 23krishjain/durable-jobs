@@ -46,6 +46,11 @@ class Queue:
             con.execute('''CREATE TABLE IF NOT EXISTS task_limits (
                 task TEXT PRIMARY KEY,
                 running_limit INTEGER NOT NULL)''')
+            con.execute('''CREATE TABLE IF NOT EXISTS job_deps (
+                job_id TEXT NOT NULL,
+                depends_on TEXT NOT NULL,
+                PRIMARY KEY (job_id, depends_on))''')
+            con.execute('CREATE INDEX IF NOT EXISTS job_deps_parent ON job_deps(depends_on)')
             self._migrate(con)
             con.execute('CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available)')
 
@@ -111,7 +116,8 @@ class Queue:
             raise ValueError('JSON exceeds 64KiB')
         return encoded
 
-    def submit(self, task, payload, *, key, max_attempts=3, run_at=None, delay=None):
+    def submit(self, task, payload, *, key, max_attempts=3, run_at=None, delay=None,
+               depends_on=None):
         """Enqueue a job. `run_at` (absolute epoch seconds) or `delay` (seconds
         from now) makes it a scheduled job: no worker can claim it before that
         time. Give at most one of the two; neither means claimable at once.
@@ -119,7 +125,14 @@ class Queue:
         A duplicate submit with the same key returns the existing job and does
         NOT move its schedule, so a retried request cannot silently postpone
         work. Re-submitting a key as immediate when it is scheduled (or the
-        reverse) is a Conflict rather than a silent mismatch."""
+        reverse) is a Conflict rather than a silent mismatch.
+
+        `depends_on` is a list of job ids that must all reach `succeeded` before
+        this job can be claimed. Edges only ever point at jobs that already
+        exist, so the graph is a DAG by construction and no cycle check is
+        needed. A dependency that ends `dead` or `canceled` makes this job
+        unrunnable: the next claim marks it dead with a dependency error rather
+        than leaving it queued forever."""
         if not isinstance(task, str) or not task or len(task) > 100:
             raise ValueError('task must be 1-100 characters')
         if not isinstance(key, str) or not key or len(key) > 200:
@@ -139,6 +152,16 @@ class Queue:
                 raise ValueError('run_at must be a finite number of epoch seconds')
             due = max(now, float(run_at))
         scheduled = due > now
+        deps = []
+        if depends_on is not None:
+            if isinstance(depends_on, str) or not isinstance(depends_on, (list, tuple)):
+                raise ValueError('depends_on must be a list of job ids')
+            for dep in depends_on:
+                if not isinstance(dep, str) or not dep:
+                    raise ValueError('every dependency must be a non-empty job id')
+                if dep in deps:
+                    raise ValueError('duplicate dependency: %s' % dep)
+                deps.append(dep)
         with self._transaction() as con:
             old = con.execute('SELECT * FROM jobs WHERE idem=?', (key,)).fetchone()
             if old:
@@ -149,11 +172,17 @@ class Queue:
                     raise Conflict('idempotency key already names an %s job' %
                                    ('scheduled' if was_scheduled else 'immediate'))
                 return old['id']
+            for dep in deps:
+                if con.execute('SELECT 1 FROM jobs WHERE id=?', (dep,)).fetchone() is None:
+                    raise ValueError('dependency is not a known job id')
             ident = str(uuid.uuid4())
             con.execute('''INSERT INTO jobs
                 (id,idem,task,payload,state,attempts,max_attempts,available,created,run_at)
                 VALUES (?,?,?,?,'queued',0,?,?,?,?)''',
                 (ident, key, task, body, max_attempts, due, now, due))
+            for dep in deps:
+                con.execute('INSERT INTO job_deps (job_id, depends_on) VALUES (?,?)',
+                            (ident, dep))
             return ident
 
     def claim(self, *, lease_seconds=30):
@@ -167,11 +196,20 @@ class Queue:
                 token=NULL, lease_until=NULL, available=?, error='lease expired',
                 finished=CASE WHEN cancel_requested OR attempts>=max_attempts THEN ? ELSE finished END
                 WHERE state='running' AND lease_until<=?''', (now, now, now))
+            # A dependency that ended dead or canceled can never succeed, so the
+            # dependent job is unrunnable: mark it dead here rather than leaving
+            # it queued forever with no way to tell why it never ran.
+            con.execute('''UPDATE jobs SET state='dead', error='dependency failed', finished=?
+                WHERE state='queued' AND EXISTS (
+                    SELECT 1 FROM job_deps d JOIN jobs p ON p.id=d.depends_on
+                    WHERE d.job_id=jobs.id AND p.state IN ('dead','canceled'))''', (now,))
             row = con.execute('''SELECT * FROM jobs j WHERE state='queued' AND available<=?
                 AND (NOT EXISTS (SELECT 1 FROM task_limits l WHERE l.task=j.task)
                      OR (SELECT COUNT(*) FROM jobs r
                          WHERE r.state='running' AND r.task=j.task)
                         < (SELECT l.running_limit FROM task_limits l WHERE l.task=j.task))
+                AND NOT EXISTS (SELECT 1 FROM job_deps d JOIN jobs p ON p.id=d.depends_on
+                                WHERE d.job_id=j.id AND p.state<>'succeeded')
                 ORDER BY available,created,id LIMIT 1''', (now,)).fetchone()
             if row is None:
                 return None
@@ -437,12 +475,31 @@ class Queue:
                               (state, cutoff))
             return cur.rowcount
 
+    def dependencies(self, ident):
+        """Job ids this job waits for, oldest edge first."""
+        with self._transaction() as con:
+            if con.execute('SELECT 1 FROM jobs WHERE id=?', (ident,)).fetchone() is None:
+                raise KeyError(ident)
+            return [r[0] for r in con.execute(
+                'SELECT depends_on FROM job_deps WHERE job_id=? ORDER BY depends_on',
+                (ident,)).fetchall()]
+
+    def dependents(self, ident):
+        """Job ids waiting for this job, oldest edge first."""
+        with self._transaction() as con:
+            return [r[0] for r in con.execute(
+                'SELECT job_id FROM job_deps WHERE depends_on=? ORDER BY job_id',
+                (ident,)).fetchall()]
+
     def get(self, ident):
         with self._transaction() as con:
             row = con.execute('SELECT * FROM jobs WHERE id=?', (ident,)).fetchone()
             if row is None:
                 raise KeyError(ident)
             out = dict(row)
+            out['depends_on'] = [r[0] for r in con.execute(
+                'SELECT depends_on FROM job_deps WHERE job_id=? ORDER BY depends_on',
+                (ident,)).fetchall()]
             # Ownership tokens are internal capabilities, not status fields.
             del out['token']
             out['cancel_requested'] = bool(out['cancel_requested'])

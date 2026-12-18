@@ -103,6 +103,15 @@ may run (`None` when nothing is queued), so a poller can sleep instead of
 spinning. CLI: `submit ... --delay SECONDS` or `submit ... --at 2026-12-10T21:00:00`
 (local time when no offset is given), `next`. API: `run_at`/`delay` on
 `POST /jobs`, `GET /jobs/next`.
+- Job dependencies: `submit(..., depends_on=[job_id, ...])` keeps a job
+unclaimable until every listed job has `succeeded`. Edges can only point at jobs
+that already exist, so the graph is a DAG by construction and no cycle check is
+needed. A dependency that ends `dead` or `canceled` can never succeed, so the
+next `claim` marks the dependent `dead` with a `dependency failed` error instead
+of leaving it queued forever with no explanation. Replay the dependency first,
+then the dependent, to recover. `dependencies(id)` and `dependents(id)` show both
+directions; `get` includes `depends_on`. CLI: `submit ... --depends-on JOB_ID`
+(repeatable), `deps ID`. API: `depends_on` on `POST /jobs`.
 - Per-task running caps: `set_task_limit(task, n)` keeps at most `n` jobs of
 that task in the `running` state. A job of a capped task is skipped while the
 cap is reached, so `claim` returns the next eligible job (another task) instead
@@ -175,7 +184,10 @@ processes. Pruning is manual and destructive; archiving is a separate export
 step (JSONL, oldest first) or the prune `--export` flag, not an automatic
 archive table. The API export is a streaming GET (`/jobs/export`,
 `application/x-ndjson`); the HTTP prune takes no server-side file path on
-purpose. Delayed jobs are one-shot: there is no recurring/cron schedule,
+purpose. Dependencies are one level of gating, not a workflow engine: no
+fan-out limits, no timeout on a waiting job, no automatic retry of a dependent
+when its dependency is replayed, and no ordering between siblings.
+Delayed jobs are one-shot: there is no recurring/cron schedule,
 calendar of future runs or priority queue. The metrics endpoint is a gauge
 snapshot for a local scraper, not a metrics pipeline: no histograms, no
 per-task labels, no retention, and nothing here has been run against a real
@@ -187,7 +199,7 @@ columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 128 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 138 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite

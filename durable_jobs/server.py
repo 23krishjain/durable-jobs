@@ -159,7 +159,7 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
                     if data is None:
                         return
                     unknown = set(data) - {'key', 'task', 'payload', 'max_attempts',
-                                            'run_at', 'delay'}
+                                            'run_at', 'delay', 'depends_on'}
                     if unknown:
                         raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
                     if 'key' not in data or 'task' not in data or 'payload' not in data:
@@ -167,7 +167,8 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
                     validate(data['task'], data['payload'])
                     ident = queue.submit(data['task'], data['payload'], key=data['key'],
                                          max_attempts=data.get('max_attempts', 3),
-                                         run_at=data.get('run_at'), delay=data.get('delay'))
+                                         run_at=data.get('run_at'), delay=data.get('delay'),
+                                         depends_on=data.get('depends_on'))
                     self._json(201, {'id': ident, 'run_at': queue.get(ident)['run_at']})
                 else:
                     parts = [p for p in path.split('/') if p]

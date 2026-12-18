@@ -217,6 +217,28 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/jobs/export?state=queued')[0], 400)
         self.assertEqual(self.request('GET', '/jobs/export?older_than=nope')[0], 400)
 
+    def test_dependencies_roundtrip(self):
+        status, first = self.request('POST', '/jobs', {'key': 'a', 'task': 'sum_numbers',
+                                                      'payload': {'numbers': [1]}})
+        self.assertEqual(status, 201)
+        status, second = self.request('POST', '/jobs', {'key': 'b', 'task': 'word_count',
+                                                       'payload': {'text': 'hi there'},
+                                                       'depends_on': [first['id']]})
+        self.assertEqual(status, 201)
+        status, job = self.request('GET', '/jobs/' + second['id'])
+        self.assertEqual(job['depends_on'], [first['id']])
+        claimed = self.queue.claim()
+        self.assertEqual(claimed['id'], first['id'])
+        self.assertIsNone(self.queue.claim())
+        self.queue.complete(claimed['id'], claimed['token'], {'total': 1})
+        self.assertEqual(self.queue.claim()['id'], second['id'])
+
+    def test_dependency_validation(self):
+        base = {'key': 'x', 'task': 'sum_numbers', 'payload': {'numbers': [1]}}
+        self.assertEqual(self.request('POST', '/jobs', dict(base, depends_on=['nope']))[0], 400)
+        self.assertEqual(self.request('POST', '/jobs', dict(base, depends_on='nope'))[0], 400)
+        self.assertEqual(self.request('POST', '/jobs', dict(base, depends_on=[1]))[0], 400)
+
     def test_limits_roundtrip(self):
         status, data = self.request('GET', '/limits')
         self.assertEqual((status, data), (200, {'limits': {}, 'running': {}}))

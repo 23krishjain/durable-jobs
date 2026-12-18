@@ -28,6 +28,8 @@ def main():
                         help='Do not run before this many seconds from now')
     submit.add_argument('--at', metavar='ISO8601',
                         help='Do not run before this local time, e.g. 2026-12-10T21:00:00')
+    submit.add_argument('--depends-on', action='append', metavar='JOB_ID', default=None,
+                        help='Only claim this job after JOB_ID succeeded (repeatable)')
     status = sub.add_parser('status')
     status.add_argument('id')
     cancel = sub.add_parser('cancel')
@@ -43,6 +45,8 @@ def main():
     lim.add_argument('task')
     lim.add_argument('running_limit', type=int, help='1-1000, or 0 to remove the cap')
     sub.add_parser('limits', help='Show task caps and how many jobs of each task are running')
+    deps = sub.add_parser('deps', help='Show what a job waits for, and what waits for it')
+    deps.add_argument('id')
     lst = sub.add_parser('list')
     lst.add_argument('--state')
     lst.add_argument('--limit', type=int, default=50)
@@ -78,7 +82,8 @@ def main():
         if args.delay is not None and args.at is not None:
             parser.error('give --delay or --at, not both')
         run_at = parse_at(args.at) if args.at else None
-        print(queue.submit(args.task, payload, key=args.key, run_at=run_at, delay=args.delay))
+        print(queue.submit(args.task, payload, key=args.key, run_at=run_at, delay=args.delay,
+                           depends_on=args.depends_on))
     elif args.command == 'status':
         print(json.dumps(queue.get(args.id), indent=2))
     elif args.command == 'counts':
@@ -86,6 +91,9 @@ def main():
     elif args.command == 'limit-task':
         queue.set_task_limit(args.task, args.running_limit)
         print(json.dumps({'limits': queue.task_limits()}))
+    elif args.command == 'deps':
+        print(json.dumps({'depends_on': queue.dependencies(args.id),
+                          'dependents': queue.dependents(args.id)}, indent=2))
     elif args.command == 'limits':
         print(json.dumps({'limits': queue.task_limits(),
                           'running': queue.running_by_task()}, indent=2))
