@@ -12,31 +12,55 @@ def _fail(queue, job, reason):
     queue.fail(job['id'], job['token'], retry_delay=min(60, 2 ** (job['attempts'] - 1)), reason=reason)
 
 
-def run_one(queue, *, lease_seconds=30):
-    """Run one attempt in this process. No timeout; fine for fast tasks."""
+def _beat(queue, worker_id, job_id=None):
+    """Optional liveness write. A worker without an id simply is not registered."""
+    if worker_id:
+        queue.heartbeat(worker_id, job_id=job_id)
+
+
+def run_one(queue, *, lease_seconds=30, worker_id=None):
+    """Run one attempt in this process. No timeout; fine for fast tasks.
+
+    With worker_id, the worker registers itself and names the job it holds, so
+    `workers()` and the metrics gauge show that something is actually consuming
+    the queue. Without it, nothing is registered."""
     from .tasks import execute
+    _beat(queue, worker_id)
     job = queue.claim(lease_seconds=lease_seconds)
     if job is None:
         return None
+    _beat(queue, worker_id, job['id'])
     try:
         result = execute(job['task'], json.loads(job['payload']))
     except (ValueError, TypeError, KeyError) as exc:
         _fail(queue, job, '%s: %s' % (type(exc).__name__, exc))
     else:
         queue.complete(job['id'], job['token'], result)
+    finally:
+        _beat(queue, worker_id)
     return job['id']
 
 
-def run_supervised(queue, *, lease_seconds=30, task_timeout=10, poll=0.05):
+def run_supervised(queue, *, lease_seconds=30, task_timeout=10, poll=0.05, worker_id=None):
     """Run one attempt in a child process that can be killed.
 
     The supervisor renews the lease about every third of lease_seconds, kills the child
     when task_timeout passes (the attempt fails with a TimeoutError reason and follows
     the normal retry/dead-letter path) and kills it when cancellation is requested
     (the job becomes canceled). Returns the job id, or None when idle."""
+    _beat(queue, worker_id)
     job = queue.claim(lease_seconds=lease_seconds)
     if job is None:
         return None
+    _beat(queue, worker_id, job['id'])
+    try:
+        return _supervise(queue, job, lease_seconds=lease_seconds,
+                          task_timeout=task_timeout, poll=poll)
+    finally:
+        _beat(queue, worker_id)
+
+
+def _supervise(queue, job, *, lease_seconds, task_timeout, poll):
     request = json.dumps({'task': job['task'], 'payload': json.loads(job['payload'])})
     proc = subprocess.Popen([sys.executable, '-m', 'durable_jobs.child'], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

@@ -103,6 +103,19 @@ may run (`None` when nothing is queued), so a poller can sleep instead of
 spinning. CLI: `submit ... --delay SECONDS` or `submit ... --at 2026-12-10T21:00:00`
 (local time when no offset is given), `next`. API: `run_at`/`delay` on
 `POST /jobs`, `GET /jobs/next`.
+- Worker registry: `heartbeat(worker_id, job_id=None)` upserts one row per
+worker with the job it currently holds, so an operator can answer "is anything
+consuming this queue, and what is it running". `workers(alive_within=60)` returns
+the live ones with their age in seconds; `forget_workers(older_than=)` is the
+explicit cleanup, because nothing is deleted behind a worker's back. `run_one`
+and `run_supervised` take an optional `worker_id` and heartbeat before the claim,
+with the job id while they hold it, and again when they release it. The registry
+is advisory: a worker that stops heartbeating ages out of the list, but its job
+lease still expires on its own, so a dead worker is recovered by the lease path
+whether or not anyone cleans the registry. CLI: `heartbeat WORKER [--job ID]`,
+`workers [--alive-within S]`, `forget-workers [--older-than S]`, and `--worker`
+on `work-once` / `work-supervised`. API: `POST /workers/heartbeat`,
+`GET /workers?alive_within=`.
 - Job dependencies: `submit(..., depends_on=[job_id, ...])` keeps a job
 unclaimable until every listed job has `succeeded`. Edges can only point at jobs
 that already exist, so the graph is a DAG by construction and no cycle check is
@@ -125,7 +138,8 @@ This is a concurrency cap, not a rate limit: nothing here limits starts per
 second, and `ratelimit-py` is the separate project for that.
 - Read-only metrics: `metrics()` returns per-state counts, the age of the oldest
 queued job, the seconds until the next queued job may be claimed, and the
-database file size. `durable_jobs/metrics.py` renders them in the Prometheus
+database file size, and how many workers heartbeated recently.
+`durable_jobs/metrics.py` renders them in the Prometheus
 text format with no client library, and `GET /metrics` serves that text
 (`text/plain; version=0.0.4`). Aggregates only: no job ids, payloads, results or
 error text are exported, so nothing in the exposition can leak job content, and
@@ -148,7 +162,8 @@ alone. Submit with `submit --task pause --key K 20`.
 - Loopback-only JSON HTTP API (`serve --port`, stdlib): `POST /jobs`
 (validated submit, idempotent by key), `GET /jobs/ID`, `GET /jobs?state=&limit=`,
 `GET /counts`, `GET /jobs/export`, `GET /jobs/next`, `GET /metrics`,
-`GET /limits`, `POST /limits`, `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
+`GET /limits`, `POST /limits`, `GET /workers`, `POST /workers/heartbeat`,
+`POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
 `POST /jobs/replay-all`, `POST /jobs/prune`. Binds 127.0.0.1
 only, no auth or TLS, 256KiB body cap, strict JSON (NaN/Infinity rejected),
 unknown fields rejected. Errors are static type names plus validator messages;
@@ -184,7 +199,10 @@ processes. Pruning is manual and destructive; archiving is a separate export
 step (JSONL, oldest first) or the prune `--export` flag, not an automatic
 archive table. The API export is a streaming GET (`/jobs/export`,
 `application/x-ndjson`); the HTTP prune takes no server-side file path on
-purpose. Dependencies are one level of gating, not a workflow engine: no
+purpose. The worker registry is advisory: it records liveness, it does not
+enforce it, so nothing stops a worker that never heartbeats, and nothing here
+distributes work across workers by name. Dependencies are one level of gating,
+not a workflow engine: no
 fan-out limits, no timeout on a waiting job, no automatic retry of a dependent
 when its dependency is replayed, and no ordering between siblings.
 Delayed jobs are one-shot: there is no recurring/cron schedule,
@@ -199,7 +217,7 @@ columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 138 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 150 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite

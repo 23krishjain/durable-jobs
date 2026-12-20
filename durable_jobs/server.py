@@ -101,6 +101,13 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             try:
                 if path == '/counts':
                     self._json(200, queue.counts())
+                elif path == '/workers':
+                    raw = params.get('alive_within', ['60'])[0]
+                    try:
+                        alive_within = float(raw)
+                    except ValueError:
+                        raise ValueError('alive_within must be a number of seconds')
+                    self._json(200, {'workers': queue.workers(alive_within=alive_within)})
                 elif path == '/limits':
                     self._json(200, {'limits': queue.task_limits(),
                                      'running': queue.running_by_task()})
@@ -142,6 +149,18 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             parsed = urlparse(self.path)
             path = parsed.path
             try:
+                if path == '/workers/heartbeat':
+                    data = self._body()
+                    if data is None:
+                        return
+                    unknown = set(data) - {'worker_id', 'job_id'}
+                    if unknown:
+                        raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
+                    if 'worker_id' not in data:
+                        raise ValueError('worker_id is required')
+                    queue.heartbeat(data['worker_id'], job_id=data.get('job_id'))
+                    self._json(200, {'workers': queue.workers()})
+                    return
                 if path == '/limits':
                     data = self._body()
                     if data is None:

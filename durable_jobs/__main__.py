@@ -34,10 +34,12 @@ def main():
     status.add_argument('id')
     cancel = sub.add_parser('cancel')
     cancel.add_argument('id')
-    sub.add_parser('work-once')
+    wo = sub.add_parser('work-once')
+    wo.add_argument('--worker', help='Register this worker id with a heartbeat')
     sup = sub.add_parser('work-supervised')
     sup.add_argument('--timeout', type=float, default=10)
     sup.add_argument('--lease', type=float, default=30)
+    sup.add_argument('--worker', help='Register this worker id with a heartbeat')
     sub.add_parser('counts')
     sub.add_parser('next', help='Seconds until the next queued job may be claimed')
     sub.add_parser('metrics', help='Prometheus text exposition of queue gauges')
@@ -45,6 +47,13 @@ def main():
     lim.add_argument('task')
     lim.add_argument('running_limit', type=int, help='1-1000, or 0 to remove the cap')
     sub.add_parser('limits', help='Show task caps and how many jobs of each task are running')
+    hb = sub.add_parser('heartbeat', help='Record that a worker is alive')
+    hb.add_argument('worker_id')
+    hb.add_argument('--job', help='Job id this worker is running')
+    wk = sub.add_parser('workers', help='Workers that heartbeated recently')
+    wk.add_argument('--alive-within', type=float, default=60)
+    fw = sub.add_parser('forget-workers', help='Delete worker rows not seen recently')
+    fw.add_argument('--older-than', type=float, default=60)
     deps = sub.add_parser('deps', help='Show what a job waits for, and what waits for it')
     deps.add_argument('id')
     lst = sub.add_parser('list')
@@ -91,6 +100,12 @@ def main():
     elif args.command == 'limit-task':
         queue.set_task_limit(args.task, args.running_limit)
         print(json.dumps({'limits': queue.task_limits()}))
+    elif args.command == 'heartbeat':
+        print(json.dumps(queue.heartbeat(args.worker_id, job_id=args.job)))
+    elif args.command == 'workers':
+        print(json.dumps({'workers': queue.workers(alive_within=args.alive_within)}, indent=2))
+    elif args.command == 'forget-workers':
+        print(json.dumps({'forgotten': queue.forget_workers(older_than=args.older_than)}))
     elif args.command == 'deps':
         print(json.dumps({'depends_on': queue.dependencies(args.id),
                           'dependents': queue.dependents(args.id)}, indent=2))
@@ -121,9 +136,10 @@ def main():
         from .server import main as serve_main
         return serve_main(['--db', args.db, '--port', str(args.port)])
     elif args.command == 'work-supervised':
-        print(run_supervised(queue, lease_seconds=args.lease, task_timeout=args.timeout) or 'idle')
+        print(run_supervised(queue, lease_seconds=args.lease, task_timeout=args.timeout,
+                             worker_id=args.worker) or 'idle')
     else:
-        print(run_one(queue) or 'idle')
+        print(run_one(queue, worker_id=args.worker) or 'idle')
 
 
 if __name__ == '__main__':

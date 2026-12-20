@@ -51,6 +51,11 @@ class Queue:
                 depends_on TEXT NOT NULL,
                 PRIMARY KEY (job_id, depends_on))''')
             con.execute('CREATE INDEX IF NOT EXISTS job_deps_parent ON job_deps(depends_on)')
+            con.execute('''CREATE TABLE IF NOT EXISTS workers (
+                worker_id TEXT PRIMARY KEY,
+                last_seen REAL NOT NULL,
+                job_id TEXT,
+                started REAL NOT NULL)''')
             self._migrate(con)
             con.execute('CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state, available)')
 
@@ -314,8 +319,12 @@ class Queue:
             size = os.path.getsize(self.path)
         except OSError:
             size = 0
+        with self._transaction() as con:
+            alive = con.execute('SELECT count(*) FROM workers WHERE last_seen >= ?',
+                                (now - self.DEFAULT_ALIVE_WITHIN,)).fetchone()[0]
         return {'jobs': jobs, 'oldest_queued_seconds': oldest,
-                'next_due_seconds': due, 'database_bytes': size}
+                'next_due_seconds': due, 'database_bytes': size,
+                'workers_alive': alive}
 
     def next_available_in(self):
         """Seconds until the next queued job may be claimed, or None when no job
@@ -327,6 +336,50 @@ class Queue:
         if row is None or row[0] is None:
             return None
         return max(0.0, float(row[0]) - now)
+
+    DEFAULT_ALIVE_WITHIN = 60.0
+
+    def heartbeat(self, worker_id, *, job_id=None):
+        """Record that a worker is alive now, optionally naming the job it holds.
+
+        A registry row per worker, upserted, so a long-lived worker reports
+        liveness with one cheap write and no growing history. A worker that
+        stops heartbeating simply ages out of `workers()`; nothing is deleted
+        behind its back, and `forget_workers` is the explicit cleanup.
+        """
+        if not isinstance(worker_id, str) or not worker_id or len(worker_id) > 100:
+            raise ValueError('worker_id must be 1-100 characters')
+        if job_id is not None and not isinstance(job_id, str):
+            raise ValueError('job_id must be a job id string or None')
+        now = self._now()
+        with self._transaction() as con:
+            if job_id is not None:
+                if con.execute('SELECT 1 FROM jobs WHERE id=?', (job_id,)).fetchone() is None:
+                    raise ValueError('job_id is not a known job id')
+            con.execute('''INSERT INTO workers (worker_id, last_seen, job_id, started)
+                VALUES (?,?,?,?)
+                ON CONFLICT(worker_id) DO UPDATE SET last_seen=excluded.last_seen,
+                    job_id=excluded.job_id''', (worker_id, now, job_id, now))
+        return {'worker_id': worker_id, 'last_seen': now, 'job_id': job_id}
+
+    def workers(self, *, alive_within=DEFAULT_ALIVE_WITHIN):
+        """Workers seen within the window, newest first, with their age in seconds."""
+        self._nonnegative(alive_within, 'alive_within')
+        now = self._now()
+        with self._transaction() as con:
+            rows = con.execute('''SELECT worker_id, last_seen, job_id FROM workers
+                WHERE last_seen >= ? ORDER BY last_seen DESC, worker_id''',
+                (now - float(alive_within),)).fetchall()
+        return [{'worker_id': r['worker_id'], 'job_id': r['job_id'],
+                 'seconds_since': max(0.0, now - float(r['last_seen']))} for r in rows]
+
+    def forget_workers(self, *, older_than=DEFAULT_ALIVE_WITHIN):
+        """Delete registry rows not seen for this long. Returns how many went."""
+        self._nonnegative(older_than, 'older_than')
+        cutoff = self._now() - float(older_than)
+        with self._transaction() as con:
+            cur = con.execute('DELETE FROM workers WHERE last_seen < ?', (cutoff,))
+            return cur.rowcount
 
     def set_task_limit(self, task, running_limit):
         """Cap how many jobs of one task may run at the same time. A job of a

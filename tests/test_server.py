@@ -217,6 +217,23 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/jobs/export?state=queued')[0], 400)
         self.assertEqual(self.request('GET', '/jobs/export?older_than=nope')[0], 400)
 
+    def test_workers_roundtrip(self):
+        status, data = self.request('GET', '/workers')
+        self.assertEqual((status, data), (200, {'workers': []}))
+        status, data = self.request('POST', '/workers/heartbeat', {'worker_id': 'w1'})
+        self.assertEqual(status, 200)
+        self.assertEqual([w['worker_id'] for w in data['workers']], ['w1'])
+        status, data = self.request('GET', '/workers?alive_within=0.0001')
+        self.assertEqual((status, data['workers']), (200, []))
+
+    def test_workers_validation(self):
+        self.assertEqual(self.request('POST', '/workers/heartbeat', {'job_id': 'x'})[0], 400)
+        self.assertEqual(self.request('POST', '/workers/heartbeat', {'worker_id': 'w',
+                                                                     'job_id': 'nope'})[0], 400)
+        self.assertEqual(self.request('POST', '/workers/heartbeat', {'worker_id': 'w',
+                                                                     'extra': 1})[0], 400)
+        self.assertEqual(self.request('GET', '/workers?alive_within=nope')[0], 400)
+
     def test_dependencies_roundtrip(self):
         status, first = self.request('POST', '/jobs', {'key': 'a', 'task': 'sum_numbers',
                                                       'payload': {'numbers': [1]}})

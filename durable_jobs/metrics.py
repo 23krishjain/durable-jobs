@@ -46,4 +46,8 @@ def render(values):
             [] if due is None else [('', due)])
     _family(lines, PREFIX + '_database_bytes', 'Size of the SQLite database file.',
             [('', values['database_bytes'])])
+    alive = values.get('workers_alive')
+    _family(lines, PREFIX + '_workers_alive',
+            'Workers that sent a heartbeat within the liveness window.',
+            [] if alive is None else [('', alive)])
     return '\n'.join(lines) + '\n'
