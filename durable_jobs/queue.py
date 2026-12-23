@@ -23,6 +23,12 @@ class CancelRequested(RuntimeError):
     """Raised to a lease holder when renewal finds a cancellation request."""
 
 
+def policy_delay(policy, attempts):
+    """Delay after `attempts` failed attempts under a policy row. Capped, never negative."""
+    delay = float(policy['base']) * float(policy['factor']) ** max(0, int(attempts) - 1)
+    return min(delay, float(policy['max_delay']))
+
+
 def positive(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(name + ' must be positive and finite')
@@ -51,6 +57,12 @@ class Queue:
                 depends_on TEXT NOT NULL,
                 PRIMARY KEY (job_id, depends_on))''')
             con.execute('CREATE INDEX IF NOT EXISTS job_deps_parent ON job_deps(depends_on)')
+            con.execute('''CREATE TABLE IF NOT EXISTS retry_policies (
+                task TEXT PRIMARY KEY,
+                base REAL NOT NULL,
+                factor REAL NOT NULL,
+                max_delay REAL NOT NULL,
+                max_attempts INTEGER)''')
             con.execute('''CREATE TABLE IF NOT EXISTS workers (
                 worker_id TEXT PRIMARY KEY,
                 last_seen REAL NOT NULL,
@@ -237,8 +249,15 @@ class Queue:
             con.execute("UPDATE jobs SET state='succeeded',result=?,token=NULL,lease_until=NULL,error=NULL,finished=? WHERE id=?",
                         (encoded, now, ident))
 
-    def fail(self, ident, token, *, retry_delay=1, reason='task failed'):
-        positive(retry_delay, 'retry_delay')
+    def fail(self, ident, token, *, retry_delay=None, reason='task failed'):
+        """Record a failed attempt. `retry_delay` wins when given; otherwise the
+        task's retry policy decides, and with no policy the delay is 1 second.
+
+        The delay is a property of the queue, not of whoever happened to call
+        fail(): a caller that knows better can still override it, but the default
+        no longer has to be reimplemented in every worker."""
+        if retry_delay is not None:
+            positive(retry_delay, 'retry_delay')
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError('reason must be a non-empty string')
         reason = reason.strip()[:500]  # stored for inspection; never put secrets here
@@ -246,9 +265,14 @@ class Queue:
         with self._transaction() as con:
             row = self._owned(con, ident, token, now)
             state = 'dead' if row['attempts'] >= row['max_attempts'] else 'queued'
+            if retry_delay is None:
+                policy = con.execute('SELECT * FROM retry_policies WHERE task=?',
+                                     (row['task'],)).fetchone()
+                retry_delay = (policy_delay(policy, row['attempts'])
+                               if policy is not None else 1.0)
             con.execute('''UPDATE jobs SET state=?,available=?,error=?,
                 token=NULL,lease_until=NULL,finished=? WHERE id=?''',
-                (state, now + retry_delay, reason, now if state == 'dead' else None, ident))
+                (state, now + float(retry_delay), reason, now if state == 'dead' else None, ident))
 
     def renew(self, ident, token, *, lease_seconds=30):
         """Extend a live lease from now. Raises CancelRequested if cancel was asked for."""
@@ -338,6 +362,41 @@ class Queue:
         return max(0.0, float(row[0]) - now)
 
     DEFAULT_ALIVE_WITHIN = 60.0
+
+    def set_retry_policy(self, task, *, base=1.0, factor=2.0, max_delay=60.0, max_attempts=None):
+        """Per-task backoff: delay after attempt n is base * factor**(n-1), capped
+        at max_delay. A policy of None for max_attempts means the per-job
+        max_attempts still decides when a job dies; this table only shapes the
+        wait between attempts."""
+        if not isinstance(task, str) or not task or len(task) > 100:
+            raise ValueError('task must be 1-100 characters')
+        positive(base, 'base')
+        if isinstance(factor, bool) or not isinstance(factor, (int, float)) \
+                or not math.isfinite(factor) or factor < 1:
+            raise ValueError('factor must be a finite number >= 1')
+        positive(max_delay, 'max_delay')
+        if max_delay < base:
+            raise ValueError('max_delay must be at least base')
+        if max_attempts is not None and (type(max_attempts) is not int
+                                         or not 1 <= max_attempts <= 20):
+            raise ValueError('max_attempts must be 1-20 or None')
+        with self._transaction() as con:
+            con.execute('''INSERT INTO retry_policies (task, base, factor, max_delay, max_attempts)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(task) DO UPDATE SET base=excluded.base, factor=excluded.factor,
+                    max_delay=excluded.max_delay, max_attempts=excluded.max_attempts''',
+                (task, float(base), float(factor), float(max_delay), max_attempts))
+
+    def clear_retry_policy(self, task):
+        with self._transaction() as con:
+            return con.execute('DELETE FROM retry_policies WHERE task=?', (task,)).rowcount
+
+    def retry_policies(self):
+        with self._transaction() as con:
+            return {r['task']: {'base': r['base'], 'factor': r['factor'],
+                                'max_delay': r['max_delay'],
+                                'max_attempts': r['max_attempts']}
+                    for r in con.execute('SELECT * FROM retry_policies').fetchall()}
 
     def heartbeat(self, worker_id, *, job_id=None):
         """Record that a worker is alive now, optionally naming the job it holds.

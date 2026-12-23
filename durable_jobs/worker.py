@@ -9,7 +9,11 @@ from .tasks import TASKS, validate  # noqa: F401  (validate re-exported)
 
 
 def _fail(queue, job, reason):
-    queue.fail(job['id'], job['token'], retry_delay=min(60, 2 ** (job['attempts'] - 1)), reason=reason)
+    """A configured per-task policy wins; otherwise the worker keeps its own backoff."""
+    policy = job['task'] in queue.retry_policies()
+    queue.fail(job['id'], job['token'],
+               retry_delay=None if policy else min(60, 2 ** (job['attempts'] - 1)),
+               reason=reason)
 
 
 def _beat(queue, worker_id, job_id=None):

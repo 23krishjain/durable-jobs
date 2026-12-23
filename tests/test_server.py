@@ -217,6 +217,31 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/jobs/export?state=queued')[0], 400)
         self.assertEqual(self.request('GET', '/jobs/export?older_than=nope')[0], 400)
 
+    def test_retry_policies_roundtrip(self):
+        status, data = self.request('GET', '/retry-policies')
+        self.assertEqual((status, data), (200, {'policies': {}}))
+        status, data = self.request('POST', '/retry-policies',
+                                    {'task': 'sum_numbers', 'base': 5, 'factor': 2,
+                                     'max_delay': 30})
+        self.assertEqual(status, 200)
+        self.assertEqual(data['policies']['sum_numbers']['base'], 5.0)
+        # The policy drives the retry delay for that task.
+        self.submit(key='a')
+        job = self.queue.claim()
+        self.queue.fail(job['id'], job['token'], reason='boom')
+        # Real clock here, so allow for the milliseconds between submit and fail.
+        self.assertAlmostEqual(self.queue.get(job['id'])['available']
+                               - job['created'], 5.0, places=1)
+
+    def test_retry_policy_validation(self):
+        self.assertEqual(self.request('POST', '/retry-policies', {'base': 1})[0], 400)
+        self.assertEqual(self.request('POST', '/retry-policies',
+                                      {'task': 'x', 'factor': 0.5})[0], 400)
+        self.assertEqual(self.request('POST', '/retry-policies',
+                                      {'task': 'x', 'base': 9, 'max_delay': 2})[0], 400)
+        self.assertEqual(self.request('POST', '/retry-policies',
+                                      {'task': 'x', 'extra': 1})[0], 400)
+
     def test_workers_roundtrip(self):
         status, data = self.request('GET', '/workers')
         self.assertEqual((status, data), (200, {'workers': []}))

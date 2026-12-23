@@ -101,6 +101,8 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             try:
                 if path == '/counts':
                     self._json(200, queue.counts())
+                elif path == '/retry-policies':
+                    self._json(200, {'policies': queue.retry_policies()})
                 elif path == '/workers':
                     raw = params.get('alive_within', ['60'])[0]
                     try:
@@ -149,6 +151,21 @@ def make_handler(queue, max_bytes=MAX_BODY_BYTES):
             parsed = urlparse(self.path)
             path = parsed.path
             try:
+                if path == '/retry-policies':
+                    data = self._body()
+                    if data is None:
+                        return
+                    unknown = set(data) - {'task', 'base', 'factor', 'max_delay', 'max_attempts'}
+                    if unknown:
+                        raise ValueError('unknown fields: ' + ', '.join(sorted(unknown)))
+                    if 'task' not in data:
+                        raise ValueError('task is required')
+                    queue.set_retry_policy(data['task'], base=data.get('base', 1.0),
+                                           factor=data.get('factor', 2.0),
+                                           max_delay=data.get('max_delay', 60.0),
+                                           max_attempts=data.get('max_attempts'))
+                    self._json(200, {'policies': queue.retry_policies()})
+                    return
                 if path == '/workers/heartbeat':
                     data = self._body()
                     if data is None:

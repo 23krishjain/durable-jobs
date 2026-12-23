@@ -47,6 +47,15 @@ def main():
     lim.add_argument('task')
     lim.add_argument('running_limit', type=int, help='1-1000, or 0 to remove the cap')
     sub.add_parser('limits', help='Show task caps and how many jobs of each task are running')
+    rp = sub.add_parser('retry-policy', help='Set a per-task backoff policy')
+    rp.add_argument('task')
+    rp.add_argument('--base', type=float, default=1.0)
+    rp.add_argument('--factor', type=float, default=2.0)
+    rp.add_argument('--max-delay', type=float, default=60.0)
+    rp.add_argument('--max-attempts', type=int)
+    sub.add_parser('retry-policies', help='Show the retry policies that are set')
+    crp = sub.add_parser('clear-retry-policy', help='Remove a task retry policy')
+    crp.add_argument('task')
     hb = sub.add_parser('heartbeat', help='Record that a worker is alive')
     hb.add_argument('worker_id')
     hb.add_argument('--job', help='Job id this worker is running')
@@ -100,6 +109,14 @@ def main():
     elif args.command == 'limit-task':
         queue.set_task_limit(args.task, args.running_limit)
         print(json.dumps({'limits': queue.task_limits()}))
+    elif args.command == 'retry-policy':
+        queue.set_retry_policy(args.task, base=args.base, factor=args.factor,
+                               max_delay=args.max_delay, max_attempts=args.max_attempts)
+        print(json.dumps({'policies': queue.retry_policies()}, indent=2))
+    elif args.command == 'retry-policies':
+        print(json.dumps({'policies': queue.retry_policies()}, indent=2))
+    elif args.command == 'clear-retry-policy':
+        print(json.dumps({'cleared': queue.clear_retry_policy(args.task)}))
     elif args.command == 'heartbeat':
         print(json.dumps(queue.heartbeat(args.worker_id, job_id=args.job)))
     elif args.command == 'workers':

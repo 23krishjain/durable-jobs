@@ -103,6 +103,17 @@ may run (`None` when nothing is queued), so a poller can sleep instead of
 spinning. CLI: `submit ... --delay SECONDS` or `submit ... --at 2026-12-10T21:00:00`
 (local time when no offset is given), `next`. API: `run_at`/`delay` on
 `POST /jobs`, `GET /jobs/next`.
+- Per-task retry policy: `set_retry_policy(task, base=1, factor=2, max_delay=60,
+  max_attempts=None)` makes the wait after a failed attempt a property of the
+queue instead of the caller: the delay after attempt n is `base * factor**(n-1)`,
+capped at `max_delay`. `fail(..., retry_delay=None)` uses it; an explicit
+`retry_delay` still wins, and with no policy the delay stays the old 1 second.
+The demo worker keeps its own exponential backoff when no policy is set and
+defers to the policy when one is. A policy does not change when a job dies: the
+job's own `max_attempts` still decides that, and the policy's `max_attempts`
+field is recorded for reference only. CLI: `retry-policy TASK [--base --factor
+--max-delay --max-attempts]`, `retry-policies`, `clear-retry-policy TASK`. API:
+`GET /retry-policies`, `POST /retry-policies`.
 - Worker registry: `heartbeat(worker_id, job_id=None)` upserts one row per
 worker with the job it currently holds, so an operator can answer "is anything
 consuming this queue, and what is it running". `workers(alive_within=60)` returns
@@ -163,6 +174,7 @@ alone. Submit with `submit --task pause --key K 20`.
 (validated submit, idempotent by key), `GET /jobs/ID`, `GET /jobs?state=&limit=`,
 `GET /counts`, `GET /jobs/export`, `GET /jobs/next`, `GET /metrics`,
 `GET /limits`, `POST /limits`, `GET /workers`, `POST /workers/heartbeat`,
+`GET /retry-policies`, `POST /retry-policies`,
 `POST /jobs/ID/cancel`, `POST /jobs/ID/replay`,
 `POST /jobs/replay-all`, `POST /jobs/prune`. Binds 127.0.0.1
 only, no auth or TLS, 256KiB body cap, strict JSON (NaN/Infinity rejected),
@@ -217,7 +229,7 @@ columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 150 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 164 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite
