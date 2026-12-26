@@ -8,6 +8,52 @@ from .queue import CancelRequested, LostLease
 from .tasks import TASKS, validate  # noqa: F401  (validate re-exported)
 
 
+def run_loop(queue, *, worker_id=None, supervised=True, idle_sleep=1.0, max_sleep=30.0,
+             max_jobs=None, stop=None, lease_seconds=30, task_timeout=10, sleeper=None):
+    """Work until stopped, sleeping on the queue's own due time instead of polling.
+
+    A worker that loops on `run_one` has to choose a poll interval: too short
+    burns CPU and database transactions on an idle queue, too long adds latency
+    to every job. `next_available_in()` answers the question directly, so this
+    loop sleeps exactly until the next job is due, capped by `max_sleep` so a
+    job scheduled hours away does not stop the worker from noticing `stop()`,
+    and falls back to `idle_sleep` when the queue is empty.
+
+    Returns the number of attempts it ran. `stop` is an optional callable
+    checked before each wait, which is what makes the loop testable and what a
+    signal handler would set. `sleeper` is injectable for the same reason; it
+    defaults to time.sleep.
+    """
+    if max_jobs is not None and (type(max_jobs) is not int or max_jobs < 1):
+        raise ValueError('max_jobs must be a positive integer or None')
+    for value, name in ((idle_sleep, 'idle_sleep'), (max_sleep, 'max_sleep')):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ValueError(name + ' must be positive')
+    sleep = sleeper or time.sleep
+    run = run_supervised if supervised else run_one
+    kwargs = {'lease_seconds': lease_seconds, 'worker_id': worker_id}
+    if supervised:
+        kwargs['task_timeout'] = task_timeout
+    done = 0
+    while True:
+        if stop is not None and stop():
+            return done
+        if max_jobs is not None and done >= max_jobs:
+            return done
+        # Stay visible while waiting: an idle worker that never heartbeats looks
+        # dead in the registry and in the metrics gauge.
+        _beat(queue, worker_id)
+        wait = queue.next_available_in()
+        if wait is None:
+            sleep(idle_sleep)
+            continue
+        if wait > 0:
+            sleep(min(wait, max_sleep))
+            continue
+        if run(queue, **kwargs) is not None:
+            done += 1
+
+
 def _fail(queue, job, reason):
     """A configured per-task policy wins; otherwise the worker keeps its own backoff."""
     policy = job['task'] in queue.retry_policies()

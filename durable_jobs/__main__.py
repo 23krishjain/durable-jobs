@@ -40,6 +40,14 @@ def main():
     sup.add_argument('--timeout', type=float, default=10)
     sup.add_argument('--lease', type=float, default=30)
     sup.add_argument('--worker', help='Register this worker id with a heartbeat')
+    loop = sub.add_parser('work-loop', help='Work until stopped, sleeping on the next due time')
+    loop.add_argument('--worker')
+    loop.add_argument('--max-jobs', type=int)
+    loop.add_argument('--idle-sleep', type=float, default=1.0)
+    loop.add_argument('--max-sleep', type=float, default=30.0)
+    loop.add_argument('--lease', type=float, default=30)
+    loop.add_argument('--timeout', type=float, default=10)
+    loop.add_argument('--once', action='store_true', help='Single-process attempts, no child supervision')
     sub.add_parser('counts')
     sub.add_parser('next', help='Seconds until the next queued job may be claimed')
     sub.add_parser('metrics', help='Prometheus text exposition of queue gauges')
@@ -104,6 +112,13 @@ def main():
                            depends_on=args.depends_on))
     elif args.command == 'status':
         print(json.dumps(queue.get(args.id), indent=2))
+    elif args.command == 'work-loop':
+        from .worker import run_loop
+        print(json.dumps({'attempts': run_loop(
+            queue, worker_id=args.worker, supervised=not args.once,
+            idle_sleep=args.idle_sleep, max_sleep=args.max_sleep,
+            max_jobs=args.max_jobs, lease_seconds=args.lease,
+            task_timeout=args.timeout)}))
     elif args.command == 'counts':
         print(json.dumps(queue.counts()))
     elif args.command == 'limit-task':

@@ -114,6 +114,14 @@ job's own `max_attempts` still decides that, and the policy's `max_attempts`
 field is recorded for reference only. CLI: `retry-policy TASK [--base --factor
 --max-delay --max-attempts]`, `retry-policies`, `clear-retry-policy TASK`. API:
 `GET /retry-policies`, `POST /retry-policies`.
+- Claim loop: `run_loop(queue, worker_id=, supervised=True, idle_sleep=1, max_sleep=30,
+  max_jobs=, stop=)` works until stopped and sleeps on the queue's own due time
+  instead of polling: `next_available_in()` says how long until the next job can
+  run, the wait is capped by `max_sleep` so a job scheduled hours away does not
+  stop the worker noticing `stop()`, and an empty queue falls back to
+  `idle_sleep`. It heartbeats before each wait, so an idle worker still looks
+  alive. CLI: `work-loop [--worker ID] [--max-jobs N] [--idle-sleep S]
+  [--max-sleep S] [--once]`.
 - Worker registry: `heartbeat(worker_id, job_id=None)` upserts one row per
 worker with the job it currently holds, so an operator can answer "is anything
 consuming this queue, and what is it running". `workers(alive_within=60)` returns
@@ -229,7 +237,7 @@ columns since (`replays`, `finished`).
 
 ## Evidence
 
-`python -m unittest discover -s tests -v` runs 164 tests without dependencies.
+`python -m unittest discover -s tests -v` runs 172 tests without dependencies.
 The subprocess recovery test uses an actual child process that exits with
 code23 after claiming. A deterministic injected clock moves past expiry
 without a flaky sleep. Concurrent claims/submissions use independent SQLite
